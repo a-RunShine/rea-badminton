@@ -1,0 +1,43 @@
+name: tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: 公开仓库防泄露检查
+        run: tools/check-public-tree.sh
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: 构造数据单测
+        run: cd work/booking && python3 -m unittest
+      - name: 卡密存储单测
+        run: cd work/cardkey && python3 -m unittest
+
+  android:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: work/app/android
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+          cache: gradle
+          cache-dependency-path: |
+            work/app/android/**/*.gradle.kts
+            work/app/android/gradle/libs.versions.toml
+            work/app/android/gradle/wrapper/gradle-wrapper.properties
+      - uses: android-actions/setup-android@v3
+        with:
+          packages: "platform-tools platforms;android-36 build-tools;36.0.0"
+      - name: 安卓单测、打包与风味检查
+        run: ./tools/check.sh

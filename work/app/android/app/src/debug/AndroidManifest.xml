@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+    <application>
+        <!-- 仅 debug 包：用 adb 触发一次真实闹钟/前台服务，方便模拟器验收。 -->
+        <receiver
+            android:name=".duty.DutyTestReceiver"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="cn.edu.swun.badminton.action.TEST_DUTY_ALARM_IN" />
+                <action android:name="cn.edu.swun.badminton.action.TEST_DUTY_RUN_NOW" />
+            </intent-filter>
+        </receiver>
+    </application>
+
+</manifest>

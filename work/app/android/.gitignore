@@ -1,0 +1,16 @@
+.gradle/
+build/
+local.properties
+*.iml
+.idea/
+.DS_Store
+captures/
+.externalNativeBuild/
+.cxx/
+*.apk
+*.aab
+# release 签名材料：只在开发者本机，绝不进仓库
+keystore.properties
+*.jks
+*.keystore
+release-signing.properties

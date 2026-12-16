@@ -1,0 +1,23 @@
+[Unit]
+Description=rea badminton cardkey validation HTTPS service
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/rea-cardkey
+ExecStart=/usr/bin/python3 -I /opt/rea-cardkey/server.py
+Restart=always
+RestartSec=3
+User=root
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=full
+ProtectHome=true
+Environment=PYTHONUNBUFFERED=1
+# 监听 0.0.0.0:8443（可在 server.py 环境变量里覆盖）
+Environment=REA_CARDKEY_HOST=0.0.0.0
+Environment=REA_CARDKEY_PORT=8443
+
+[Install]
+WantedBy=multi-user.target

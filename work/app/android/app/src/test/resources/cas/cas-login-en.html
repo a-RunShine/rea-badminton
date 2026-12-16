@@ -1,0 +1,37 @@
+<!DOCTYPE html>
+<!--
+  测试夹具：按 #8 在真实学校 CAS 页面（WebView en-US）上看到的公开结构写成，
+  不含任何真实账号、密码或 token。
+  学号 input[name="username"]；可见密码 input#password[name="passwordText"]；
+  隐藏的 input#saltPassword[name="saltPassword"] 由页面提交时写入。
+-->
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Unified Identity Authentication</title>
+</head>
+<body>
+<div class="login-container">
+  <h1>Unified Identity Authentication</h1>
+  <form id="loginFromId" name="loginFromId" action="/authserver/login" method="post">
+    <input type="hidden" name="lt" value="LT-fixture">
+    <input type="hidden" name="execution" value="e1s1">
+    <input type="hidden" name="_eventId" value="submit">
+    <label for="username">Username</label>
+    <input id="username" name="username" type="text" placeholder="Student ID" autocomplete="username">
+    <label for="password">Password</label>
+    <input id="password" name="passwordText" type="password" placeholder="Password" autocomplete="current-password">
+    <input id="saltPassword" name="saltPassword" type="hidden" value="">
+    <input id="captcha" name="captcha" type="text" style="display:none">
+    <button id="login_submit" class="btn_login" type="submit">Login</button>
+  </form>
+</div>
+<script>
+  window.__submitted = false;
+  document.getElementById('loginFromId').addEventListener('submit', function (event) {
+    event.preventDefault();
+    window.__submitted = true;
+  });
+</script>
+</body>
+</html>

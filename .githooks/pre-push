@@ -1,0 +1,101 @@
+#!/bin/sh
+# 推送前按改动路径跑本地检查。
+#
+# 公开仓库已有 GitHub Actions（.github/workflows/test.yml：守卫 + Python 单测 + Android 检查），
+# 这层是本地补充：推之前先跑一遍，避免把红灯推到远端。
+#
+# - 每次推送：跑 tools/check-public-tree.sh（公开仓库防泄露检查）。
+# - work/booking 有改动：跑 Python 单测（优先 python3.12，避免本机默认 3.9 的已知假失败）。
+# - work/cardkey 有改动：跑卡密单测。
+# - work/app/android 有改动：跑 tools/check.sh（两个风味单测、两个 debug 包、风味检查）。
+#
+# 应急跳过：git push --no-verify
+
+set -e
+
+root=$(git rev-parse --show-toplevel)
+cd "$root"
+
+# 标准 pre-push 输入：<local ref> <local sha> <remote ref> <remote sha>
+ranges=""
+while read -r local_ref local_sha remote_ref remote_sha; do
+    [ -z "$local_sha" ] && continue
+    case "$local_sha" in
+        0000000000000000000000000000000000000000) continue ;;
+    esac
+    if [ "$remote_sha" = "0000000000000000000000000000000000000000" ]; then
+        # 新分支：以默认分支 origin/HEAD 为基线算改动，避免跨分支历史误触发单测。
+        base=$(git merge-base "$local_sha" origin/HEAD 2>/dev/null || true)
+        [ -z "$base" ] && base=$(git merge-base "$local_sha" origin/main 2>/dev/null || true)
+        [ -n "$base" ] && ranges="$ranges $base..$local_sha"
+    else
+        ranges="$ranges $remote_sha..$local_sha"
+    fi
+done
+
+changed=""
+for range in $ranges; do
+    changed="$changed
+$(git diff --name-only "$range" 2>/dev/null || true)"
+done
+# 手动跑钩子或还有未提交改动时也看得到。
+changed="$changed
+$(git diff --name-only HEAD 2>/dev/null || true)"
+
+run_python=0
+run_android=0
+run_cardkey=0
+echo "$changed" | grep -q '^work/booking/' && run_python=1 || true
+echo "$changed" | grep -q '^work/app/android/' && run_android=1 || true
+echo "$changed" | grep -q '^work/cardkey/' && run_cardkey=1 || true
+
+# 公开仓库防泄露检查：每次推送都跑。
+if [ -x "$root/tools/check-public-tree.sh" ]; then
+    echo "推送前检查：公开仓库防泄露检查"
+    "$root/tools/check-public-tree.sh"
+else
+    echo "推送前检查：找不到 tools/check-public-tree.sh" >&2
+    exit 1
+fi
+
+python_bin=""
+for candidate in python3.12 python3; do
+    if command -v "$candidate" >/dev/null 2>&1; then
+        python_bin=$candidate
+        break
+    fi
+done
+
+if [ "$run_python" = "1" ]; then
+    if [ -n "$python_bin" ]; then
+        echo "推送前检查：work/booking 单测（$python_bin）"
+        (cd "$root/work/booking" && "$python_bin" -m unittest)
+    else
+        echo "推送前检查：找不到 python3，跳过 work/booking 单测" >&2
+    fi
+fi
+
+if [ "$run_cardkey" = "1" ]; then
+    if [ -n "$python_bin" ]; then
+        echo "推送前检查：work/cardkey 单测（$python_bin）"
+        (cd "$root/work/cardkey" && "$python_bin" -m unittest)
+    else
+        echo "推送前检查：找不到 python3，跳过 work/cardkey 单测" >&2
+    fi
+fi
+
+if [ "$run_android" = "1" ]; then
+    sdk=${ANDROID_HOME:-${ANDROID_SDK_ROOT:-$HOME/Library/Android/sdk}}
+    if [ -x "$root/work/app/android/tools/check.sh" ] && [ -d "$sdk" ]; then
+        echo "推送前检查：安卓单测、打包与风味检查"
+        ANDROID_HOME="$sdk" "$root/work/app/android/tools/check.sh"
+    else
+        echo "推送前检查：找不到 Android SDK 或 check.sh，跳过安卓检查" >&2
+    fi
+fi
+
+if [ "$run_python" = "0" ] && [ "$run_android" = "0" ] && [ "$run_cardkey" = "0" ]; then
+    echo "推送前检查：这次改动不涉及单测目录"
+fi
+
+echo "推送前检查：通过"

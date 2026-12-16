@@ -1,0 +1,23 @@
+<!DOCTYPE html>
+<!--
+  测试夹具：旧版 PC 登录页结构（form id=pwdFromId，密码字段名 userPassword，
+  没有 passwordText）。用来证明自动填表不依赖字段名和中文按钮文字。
+-->
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <title>统一身份认证</title>
+</head>
+<body>
+<form id="pwdFromId" action="/authserver/login" method="post">
+  <input type="hidden" name="lt" value="LT-legacy">
+  <input type="text" name="username" id="username" placeholder="请输入学号">
+  <input type="password" name="userPassword" id="userPassword" placeholder="请输入密码">
+  <input type="hidden" name="saltPassword" id="saltPassword" value="">
+  <button id="login_submit" type="button" onclick="window.__legacySubmitted = true;">登录</button>
+</form>
+<script>
+  window.__legacySubmitted = false;
+</script>
+</body>
+</html>

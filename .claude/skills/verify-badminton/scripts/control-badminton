@@ -1,0 +1,962 @@
+#!/usr/bin/env python3
+"""Drive the rea-badminton Android app on a disposable emulator.
+
+This helper only talks to Android emulators (serial starting with ``emulator-``).
+It never targets a physical phone. See SKILL.md for the verification workflow.
+"""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import re
+import shlex
+import shutil
+import signal
+import subprocess
+import sys
+import time
+import xml.etree.ElementTree as ET
+from pathlib import Path
+
+PACKAGE = "cn.edu.swun.badminton"
+MAIN_ACTIVITY = f"{PACKAGE}/.MainActivity"
+TRIAL_APK_REL = Path("work/app/android/app/build/outputs/apk/trial/debug/app-trial-debug.apk")
+TRIAL_META_REL = Path("work/app/android/app/build/outputs/apk/trial/debug/output-metadata.json")
+ANDROID_DIR_REL = Path("work/app/android")
+DEFAULT_AVD = "Pixel_8_API_35"
+DEFAULT_SERIAL = "emulator-5554"
+DEFAULT_ROOT = Path.home() / "orca" / "rea-verify"
+ACTIVATION_TITLE = "激活抢场值守"
+ACTIVATION_PLACEHOLDER = "REA-0000-XXXX-XXXX"
+ACTIVATION_BUTTON = "激活"
+TRIAL_TEST_CARD_KEY = "REA-TEST-0000-0001"
+
+
+class ControlError(RuntimeError):
+    pass
+
+
+def repo_root() -> Path:
+    env = os.environ.get("VERIFY_REPO_ROOT")
+    if env:
+        return Path(env).expanduser().resolve()
+    # scripts/control-badminton -> scripts -> verify-badminton -> skills -> .claude -> repo
+    return Path(__file__).resolve().parents[4]
+
+
+def verify_root() -> Path:
+    return Path(os.environ.get("VERIFY_ROOT", str(DEFAULT_ROOT))).expanduser().resolve()
+
+
+def active_path() -> Path:
+    return verify_root() / "active.json"
+
+
+def load_active(required: bool = True) -> dict:
+    path = active_path()
+    if not path.exists():
+        if required:
+            raise ControlError(
+                f"没有正在运行的验证实例（找不到 {path}）。先运行 control-badminton launch。"
+            )
+        return {}
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def save_active(data: dict) -> None:
+    path = active_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
+
+def android_home() -> Path:
+    return Path(os.environ.get("ANDROID_HOME", str(Path.home() / "Library/Android/sdk"))).expanduser()
+
+
+def adb_path() -> str:
+    candidate = android_home() / "platform-tools" / "adb"
+    if candidate.exists():
+        return str(candidate)
+    found = shutil.which("adb")
+    if not found:
+        raise ControlError("找不到 adb：请安装 Android SDK platform-tools 或设置 ANDROID_HOME。")
+    return found
+
+
+def emulator_port(serial: str) -> int:
+    match = re.fullmatch(r"emulator-(\d+)", serial)
+    if not match:
+        raise ControlError(f"模拟器序列号格式应为 emulator-<端口>，例如 emulator-5554：{serial}")
+    return int(match.group(1))
+
+
+def validate_run_id(run_id: str) -> str:
+    if not run_id or "/" in run_id or "\\" in run_id or "\x00" in run_id or run_id in (".", ".."):
+        raise ControlError(f"run_id 只能是单层目录名，不能包含路径分隔符或 ..：{run_id!r}")
+    return run_id
+
+
+def serial_for(active: dict | None = None) -> str:
+    if active is None:
+        active = load_active(required=False)
+    serial = active.get("serial") or os.environ.get("VERIFY_SERIAL") or DEFAULT_SERIAL
+    if not serial.startswith("emulator-"):
+        raise ControlError(f"只允许模拟器序列号（emulator-*），拒绝操作：{serial}")
+    return serial
+
+
+def run(cmd: list[str], *, cwd: Path | None = None, env: dict | None = None,
+        timeout: float = 120, capture: bool = True) -> subprocess.CompletedProcess:
+    return subprocess.run(
+        cmd,
+        cwd=str(cwd) if cwd else None,
+        env=env,
+        timeout=timeout,
+        capture_output=capture,
+        text=True,
+    )
+
+
+def adb(serial: str, args: list[str], *, timeout: float = 60, check: bool = True) -> subprocess.CompletedProcess:
+    proc = run([adb_path(), "-s", serial, *args], timeout=timeout)
+    if check and proc.returncode != 0:
+        raise ControlError(
+            f"adb {' '.join(args)} 失败（退出码 {proc.returncode}）："
+            f"{(proc.stderr or proc.stdout or '').strip()[:400]}"
+        )
+    return proc
+
+
+def device_state(serial: str) -> str:
+    try:
+        proc = run([adb_path(), "-s", serial, "get-state"], timeout=10)
+        return (proc.stdout or "").strip() if proc.returncode == 0 else "missing"
+    except Exception:
+        return "missing"
+
+
+def sdk_java_home() -> str | None:
+    try:
+        proc = run(["/usr/libexec/java_home", "-v", "17"], timeout=10)
+        value = (proc.stdout or "").strip()
+        return value or None
+    except Exception:
+        return None
+
+
+def metadata(active: dict | None = None) -> dict:
+    root = repo_root()
+    meta_path = root / TRIAL_META_REL
+    if not meta_path.exists():
+        raise ControlError(f"找不到 {meta_path}；先构建 trialDebug。")
+    meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    elem = meta["elements"][0]
+    attrs = elem.get("attributes")
+    if not isinstance(attrs, dict):
+        attrs = elem
+    return {
+        "version_code": attrs.get("versionCode"),
+        "version_name": attrs.get("versionName"),
+        "apk": str((meta_path.parent / attrs["outputFile"]).resolve()),
+    }
+
+
+def sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        for chunk in iter(lambda: f.read(1024 * 1024), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def dump_xml(serial: str) -> str:
+    """Return the current uiautomator hierarchy as XML text."""
+    last_err = ""
+    for _ in range(6):
+        adb(serial, ["shell", "uiautomator", "dump", "/sdcard/window.xml"], timeout=30, check=False)
+        proc = adb(serial, ["exec-out", "cat", "/sdcard/window.xml"], timeout=30, check=False)
+        raw = proc.stdout or ""
+        start = raw.find("<?xml")
+        if start >= 0:
+            raw = raw[start:]
+        try:
+            ET.fromstring(raw)
+            return raw
+        except Exception as exc:  # transient "could not get idle state"
+            last_err = str(exc)
+            time.sleep(0.4)
+    raise ControlError(f"读取界面层级失败：{last_err}")
+
+
+def visible_nodes(serial: str) -> list[dict]:
+    root = ET.fromstring(dump_xml(serial))
+    nodes = []
+    for n in root.iter("node"):
+        text = n.get("text") or ""
+        desc = n.get("content-desc") or ""
+        if text or desc:
+            nodes.append({
+                "text": text,
+                "desc": desc,
+                "clickable": n.get("clickable"),
+                "enabled": n.get("enabled"),
+                "checked": n.get("checked"),
+                "selected": n.get("selected"),
+                "bounds": n.get("bounds") or "",
+            })
+    return nodes
+
+
+def match_node(serial: str, text: str | None, desc: str | None, contains: str | None,
+               index: int = 0) -> tuple[dict, tuple[int, int, int, int]]:
+    root = ET.fromstring(dump_xml(serial))
+    matches = []
+    for n in root.iter("node"):
+        t = n.get("text") or ""
+        d = n.get("content-desc") or ""
+        if text is not None and t != text:
+            continue
+        if desc is not None and d != desc:
+            continue
+        if contains is not None and contains not in t and contains not in d:
+            continue
+        bounds = n.get("bounds") or ""
+        nums = list(map(int, re.findall(r"-?\d+", bounds)))
+        if len(nums) != 4:
+            continue
+        matches.append((n, tuple(nums)))
+    if not matches:
+        raise ControlError(_not_found_message(serial, text, desc, contains))
+    if index >= len(matches):
+        raise ControlError(f"只找到 {len(matches)} 个匹配节点，无法选第 {index} 个。")
+    return matches[index]
+
+
+def _not_found_message(serial: str, text: str | None, desc: str | None,
+                       contains: str | None) -> str:
+    target = f"text={text!r}" if text is not None else (
+        f"desc={desc!r}" if desc is not None else f"contains={contains!r}"
+    )
+    try:
+        nodes = visible_nodes(serial)
+        summary = "; ".join(
+            f"text={n['text']!r} desc={n['desc']!r}" for n in nodes[:25]
+        )
+    except Exception:
+        summary = "(无法读取当前界面)"
+    return f"界面里找不到 {target}。当前可见：{summary}"
+
+
+def evidence_dir(active: dict | None = None) -> Path:
+    active = active if active is not None else load_active()
+    path = Path(active["evidence_dir"])
+    path.mkdir(parents=True, exist_ok=True)
+    return path
+
+
+def safe_name(name: str) -> Path:
+    rel = Path(name)
+    if rel.is_absolute() or ".." in rel.parts:
+        raise ControlError(f"证据文件名必须是相对路径：{name}")
+    return rel
+
+
+def emulator_alive(serial: str) -> bool:
+    return device_state(serial) != "missing"
+
+
+def emulator_avd_name(serial: str) -> str:
+    proc = adb(serial, ["emu", "avd", "name"], timeout=10, check=False)
+    lines = [line.strip() for line in (proc.stdout or "").splitlines() if line.strip()]
+    if proc.returncode != 0 or not lines:
+        raise ControlError(
+            f"无法查询 {serial} 上现有模拟器的 AVD 名称：{(proc.stderr or proc.stdout or '').strip()[:200]}"
+        )
+    return lines[0]
+
+
+def start_emulator(serial: str, avd: str, log_path: Path) -> int:
+    emulator = android_home() / "emulator" / "emulator"
+    if not emulator.exists():
+        raise ControlError(f"找不到 Android 模拟器程序：{emulator}")
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    log = log_path.open("ab")
+    proc = subprocess.Popen(
+        [
+            str(emulator),
+            "-avd", avd,
+            "-port", str(emulator_port(serial)),
+            "-no-window",
+            "-no-audio",
+            "-no-boot-anim",
+            "-gpu", "swiftshader_indirect",
+            "-no-snapshot-save",
+        ],
+        stdout=log,
+        stderr=subprocess.STDOUT,
+        start_new_session=True,
+    )
+    return proc.pid
+
+
+def wait_boot(serial: str, timeout: float = 180.0) -> None:
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        if device_state(serial) == "device":
+            boot = adb(serial, ["shell", "getprop", "sys.boot_completed"], timeout=10, check=False)
+            if (boot.stdout or "").strip() == "1":
+                time.sleep(1.0)
+                return
+        time.sleep(1.5)
+    raise ControlError(f"模拟器 {serial} 在 {int(timeout)} 秒内没有启动完成；看日志 {verify_root()}/runs/*/emulator.log")
+
+
+def wait_ui(serial: str, *, text: str | None = None, desc: str | None = None,
+            contains: str | None = None, timeout: float = 20.0) -> dict:
+    deadline = time.time() + timeout
+    last = None
+    while time.time() < deadline:
+        try:
+            nodes = visible_nodes(serial)
+            for n in nodes:
+                if text is not None and n["text"] == text:
+                    return n
+                if desc is not None and n["desc"] == desc:
+                    return n
+                if contains is not None and (contains in n["text"] or contains in n["desc"]):
+                    return n
+        except Exception as exc:
+            last = exc
+        time.sleep(0.4)
+    if last:
+        raise ControlError(f"等待界面元素超时：{last}")
+    raise ControlError(_not_found_message(serial, text, desc, contains))
+
+
+def on_activation_screen(serial: str) -> bool:
+    try:
+        return any(n["text"] == ACTIVATION_TITLE for n in visible_nodes(serial))
+    except Exception:
+        return False
+
+
+def activate_with_test_card(serial: str, card_key: str = TRIAL_TEST_CARD_KEY) -> None:
+    """Fill the first-run card-key screen with the trial-only test card and submit."""
+    try:
+        _, bounds = match_node(serial, text=ACTIVATION_PLACEHOLDER, desc=None, contains=None)
+    except ControlError:
+        _, bounds = match_node(serial, text="卡密", desc=None, contains=None)
+    x = (bounds[0] + bounds[2]) // 2
+    y = (bounds[1] + bounds[3]) // 2
+    adb(serial, ["shell", "input", "tap", str(x), str(y)])
+    time.sleep(0.4)
+    escaped = card_key.replace(" ", "%s")
+    adb(serial, ["shell", "input", "text", escaped])
+    time.sleep(0.3)
+    btn, bbounds = match_node(serial, text=ACTIVATION_BUTTON, desc=None, contains=None)
+    bx = (bbounds[0] + bbounds[2]) // 2
+    by = (bbounds[1] + bbounds[3]) // 2
+    adb(serial, ["shell", "input", "tap", str(bx), str(by)])
+    time.sleep(0.4)
+
+
+def wait_activation_or_home(serial: str, timeout: float = 30.0) -> bool:
+    """Return True if the app is showing the activation page, False if the home page."""
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        try:
+            nodes = visible_nodes(serial)
+            texts = {n["text"] for n in nodes}
+            if ACTIVATION_TITLE in texts:
+                return True
+            if "今晚值守" in texts:
+                return False
+        except Exception:
+            pass
+        time.sleep(0.4)
+    raise ControlError(f"等待启动界面超时：既没有「{ACTIVATION_TITLE}」也没有「今晚值守」。")
+
+
+# ---------------------------------------------------------------- commands
+
+def cmd_launch(args: argparse.Namespace) -> int:
+    if active_path().exists():
+        old = load_active(required=False)
+        raise ControlError(
+            f"已有验证实例在跑（run_id={old.get('run_id')}）。先运行 control-badminton cleanup 再 launch。"
+        )
+    root = repo_root()
+    android_dir = root / ANDROID_DIR_REL
+    if not android_dir.exists():
+        raise ControlError(f"仓库里找不到 {android_dir}")
+
+    run_id = validate_run_id(
+        os.environ.get("VERIFY_RUN_ID") or args.run_id or time.strftime("%Y%m%d-%H%M%S")
+    )
+    serial = os.environ.get("VERIFY_SERIAL") or DEFAULT_SERIAL
+    if not serial.startswith("emulator-"):
+        raise ControlError(f"只允许模拟器序列号（emulator-*），拒绝操作：{serial}")
+    emulator_port(serial)
+    avd = os.environ.get("VERIFY_AVD") or DEFAULT_AVD
+    if emulator_alive(serial):
+        if not args.use_existing_emulator:
+            raise ControlError(
+                f"{serial} 上已经有模拟器在运行。拒绝直接卸载/重装该实例（可能不是本次的一次性模拟器）。"
+                f"确认它是可丢弃且 AVD 为 {avd} 的测试模拟器后，加 --use-existing-emulator 重新运行 launch。"
+            )
+        actual_avd = emulator_avd_name(serial)
+        if actual_avd != avd:
+            raise ControlError(
+                f"{serial} 上现有模拟器的 AVD 是 {actual_avd!r}，与 VERIFY_AVD={avd!r} 不一致；"
+                "拒绝卸载/重装。请改用 VERIFY_AVD 指定该一次性模拟器，或先手动关闭它。"
+            )
+    base = verify_root()
+    scratch = base / "runs" / run_id
+    evid = base / "evidence" / run_id
+    scratch.mkdir(parents=True, exist_ok=True)
+    evid.mkdir(parents=True, exist_ok=True)
+
+    active = {
+        "run_id": run_id,
+        "serial": serial,
+        "avd": avd,
+        "owned_emulator": False,
+        "emulator_pid": None,
+        "installed": False,
+        "scratch_dir": str(scratch),
+        "evidence_dir": str(evid),
+        "package": PACKAGE,
+        "started_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+    }
+    save_active(active)
+
+    if not args.no_build:
+        env = os.environ.copy()
+        env.setdefault("ANDROID_HOME", str(android_home()))
+        jdk = sdk_java_home()
+        if jdk:
+            env["JAVA_HOME"] = jdk
+        proc = run(
+            ["./gradlew", "assembleTrialDebug", "--console=plain"],
+            cwd=android_dir,
+            env=env,
+            timeout=1200,
+        )
+        (scratch / "build.log").write_text((proc.stdout or "") + (proc.stderr or ""), encoding="utf-8")
+        if proc.returncode != 0:
+            tail = ((proc.stdout or "") + (proc.stderr or "")).strip().splitlines()[-12:]
+            raise ControlError("assembleTrialDebug 失败：\n" + "\n".join(tail))
+    meta = metadata()
+    apk = Path(meta["apk"])
+    if not apk.exists():
+        raise ControlError(f"找不到构建产物：{apk}")
+    active.update({
+        "apk_path": str(apk),
+        "apk_sha256": sha256_file(apk),
+        "version_name": meta["version_name"],
+        "version_code": meta["version_code"],
+    })
+    save_active(active)
+
+    if not emulator_alive(serial):
+        if args.no_start_emulator:
+            raise ControlError(f"--no-start-emulator 指定了，但 {serial} 没有连接。")
+        pid = start_emulator(serial, avd, scratch / "emulator.log")
+        active["owned_emulator"] = True
+        active["emulator_pid"] = pid
+        save_active(active)
+        wait_boot(serial)
+    else:
+        # Connected emulator might still be booting.
+        wait_boot(serial, timeout=60)
+
+    # Reach a usable state from an empty data dir: remove any old package install first.
+    adb(serial, ["uninstall", PACKAGE], timeout=60, check=False)
+    inst = adb(serial, ["install", str(apk)], timeout=180, check=False)
+    if inst.returncode != 0 or "Success" not in ((inst.stdout or "") + (inst.stderr or "")):
+        raise ControlError(f"安装 APK 失败：{(inst.stdout or '')}{(inst.stderr or '')}")
+    active["installed"] = True
+    save_active(active)
+    adb(serial, ["shell", "input", "keyevent", "KEYCODE_WAKEUP"], check=False)
+    adb(serial, ["shell", "wm", "dismiss-keyguard"], check=False)
+    start = adb(serial, ["shell", "am", "start", "-W", "-n", MAIN_ACTIVITY], timeout=60, check=False)
+    if start.returncode != 0 or "Status: ok" not in (start.stdout or ""):
+        raise ControlError(f"启动 MainActivity 失败：{(start.stdout or '')}{(start.stderr or '')}")
+    if wait_activation_or_home(serial, timeout=30):
+        # Fresh install on trialDebug: first-run card-key page. The trial-only
+        # test card passes locally without network, so the rest of the skill
+        # still lands on the home screen.
+        activate_with_test_card(serial)
+    wait_ui(serial, text="今晚值守", timeout=30)
+    wait_ui(serial, desc="自动值守", timeout=15)
+
+    print("launch: OK")
+    print(f"run_id: {run_id}")
+    print(f"serial: {serial} (owned_emulator={active['owned_emulator']})")
+    print(f"apk: {apk} sha256={active['apk_sha256']} version={meta['version_name']} ({meta['version_code']})")
+    print(f"evidence_dir: {evid}")
+    return 0
+
+
+def cmd_doctor(args: argparse.Namespace) -> int:
+    active = load_active(required=False)
+    results: list[tuple[bool, str]] = []
+
+    def check(ok: bool, label: str, hint: str = "") -> None:
+        results.append((ok, label + (f" — {hint}" if (hint and not ok) else "")))
+
+    if not active:
+        print(f"[FAIL] active instance — 找不到 {active_path()}；先运行 control-badminton launch")
+        print("doctor: FAIL (1 项失败)")
+        return 1
+    serial = active.get("serial") or ""
+    if not serial.startswith("emulator-"):
+        print(f"[FAIL] serial 是模拟器（{serial}） — 只允许 emulator-* 序列号，拒绝继续读取非模拟器设备")
+        print("doctor: FAIL (1 项失败)")
+        return 1
+    try:
+        check(True, f"serial 是模拟器（{serial}）")
+        check(bool(Path(adb_path()).exists()), f"adb 可用（{adb_path()}）")
+        state = device_state(serial)
+        check(state == "device", f"模拟器在线（adb get-state={state}）", "重新运行 launch")
+        boot = adb(serial, ["shell", "getprop", "sys.boot_completed"], check=False).stdout.strip()
+        check(boot == "1", f"系统启动完成（sys.boot_completed={boot}）")
+
+        pm = adb(serial, ["shell", "pm", "path", PACKAGE], check=False)
+        pkg_line = next((l for l in (pm.stdout or "").splitlines() if l.startswith("package:")), "")
+        check(bool(pkg_line), f"已安装 {PACKAGE}", "运行 control-badminton launch")
+        pkg_path = pkg_line.split("package:", 1)[-1].strip() if pkg_line else ""
+        if pkg_path:
+            remote_hash = adb(serial, ["shell", "sha256sum", pkg_path], check=False).stdout.strip().split()
+            installed_hash = remote_hash[0].lower() if remote_hash else ""
+            expected = (active.get("apk_sha256") or "").lower()
+            check(installed_hash == expected,
+                  f"已安装 APK 与本次构建一致（{installed_hash[:12]}…）",
+                  f"期望 {expected[:12]}…；重新运行 launch")
+        dumpsys = adb(serial, ["shell", "dumpsys", "package", PACKAGE], check=False).stdout or ""
+        flags_match = re.search(r"pkgFlags=\[([^\]]*)\]", dumpsys)
+        flags = flags_match.group(1) if flags_match else ""
+        check("DEBUGGABLE" in flags, f"安装的是调试包（pkgFlags={flags.strip()}）",
+              "release 包不能用于界面驱动；重新运行 launch")
+        ver_match = re.search(r"versionName=(\S+)", dumpsys)
+        installed_ver = ver_match.group(1) if ver_match else ""
+        expected_ver = active.get("version_name") or ""
+        check(installed_ver == expected_ver,
+              f"版本名一致（{installed_ver}）", f"期望 {expected_ver}；重新运行 launch")
+
+        resumed = adb(serial, ["shell", "dumpsys", "activity", "activities"], check=False).stdout or ""
+        resumed_lines = [line for line in resumed.splitlines() if "ResumedActivity" in line]
+        check(any(MAIN_ACTIVITY in line for line in resumed_lines),
+              "MainActivity 在前台", "运行 control-badminton launch；确认 ResumedActivity 行指向 MainActivity")
+        try:
+            nodes = visible_nodes(serial)
+            texts = {n["text"] for n in nodes}
+            descs = {n["desc"] for n in nodes}
+            check("今晚值守" in texts and {"值守", "账号", "结果", "历史"} <= descs,
+                  "界面已进入值守主页（标题和四个 tab 可见）",
+                  "应用可能停在子页；返回主页或重新 launch")
+        except Exception as exc:
+            check(False, "读取界面层级", str(exc))
+    except Exception as exc:
+        check(False, "doctor 检查过程", str(exc))
+
+    failed = 0
+    for ok, label in results:
+        print(("[OK]   " if ok else "[FAIL] ") + label)
+        if not ok:
+            failed += 1
+    if failed:
+        print(f"doctor: FAIL ({failed} 项失败)")
+        return 1
+    print(f"doctor: OK ({len(results)} 项通过) run_id={active.get('run_id')} serial={serial}")
+    return 0
+
+
+def cmd_restart(args: argparse.Namespace) -> int:
+    """Force-stop the app process and reopen MainActivity (data is preserved)."""
+    serial = serial_for()
+    adb(serial, ["shell", "am", "force-stop", PACKAGE], timeout=30, check=False)
+    time.sleep(0.6)
+    start = adb(serial, ["shell", "am", "start", "-W", "-n", MAIN_ACTIVITY], timeout=60, check=False)
+    if start.returncode != 0 or "Status: ok" not in (start.stdout or ""):
+        raise ControlError(f"重新打开 MainActivity 失败：{(start.stdout or '')}{(start.stderr or '')}")
+    if wait_activation_or_home(serial, timeout=30):
+        raise ControlError("重启后出现了卡密激活页：本机激活记录没有保留，检查 SharedPreferences 写入。")
+    wait_ui(serial, text="今晚值守", timeout=30)
+    wait_ui(serial, desc="自动值守", timeout=15)
+    print("restart: OK (已强停进程并重新打开 App，数据保留)")
+    return 0
+
+
+def cmd_visible(args: argparse.Namespace) -> int:
+    serial = serial_for()
+    nodes = visible_nodes(serial)
+    for n in nodes:
+        bits = [f"text={n['text']!r}", f"desc={n['desc']!r}"]
+        if n["clickable"] == "true":
+            bits.append("clickable")
+        if n["enabled"] == "false":
+            bits.append("disabled")
+        if n["checked"] == "true":
+            bits.append("checked")
+        if n["selected"] == "true":
+            bits.append("selected")
+        bits.append(f"bounds={n['bounds']}")
+        print(" ".join(bits))
+    return 0
+
+
+def cmd_wait(args: argparse.Namespace) -> int:
+    serial = serial_for()
+    if not any(v is not None for v in (args.text, args.desc, args.contains)):
+        raise ControlError("wait 需要 --text、--desc 或 --contains 之一。")
+    node = wait_ui(serial, text=args.text, desc=args.desc, contains=args.contains, timeout=args.timeout)
+    print(f"found text={node['text']!r} desc={node['desc']!r} bounds={node['bounds']}")
+    return 0
+
+
+def cmd_tap(args: argparse.Namespace) -> int:
+    serial = serial_for()
+    if sum(v is not None for v in (args.text, args.desc, args.contains)) != 1:
+        raise ControlError("tap 需要 --text、--desc 或 --contains 之一（只能给一个）。")
+    node, bounds = match_node(serial, args.text, args.desc, args.contains, args.index)
+    x = (bounds[0] + bounds[2]) // 2
+    y = (bounds[1] + bounds[3]) // 2
+    adb(serial, ["shell", "input", "tap", str(x), str(y)])
+    time.sleep(0.4)
+    print(f"tapped text={node.get('text')!r} desc={node.get('content-desc')!r} at {x},{y}")
+    return 0
+
+
+def cmd_longpress(args: argparse.Namespace) -> int:
+    serial = serial_for()
+    if sum(v is not None for v in (args.text, args.desc, args.contains)) != 1:
+        raise ControlError("longpress 需要 --text、--desc 或 --contains 之一（只能给一个）。")
+    node, bounds = match_node(serial, args.text, args.desc, args.contains, args.index)
+    x = (bounds[0] + bounds[2]) // 2
+    y = (bounds[1] + bounds[3]) // 2
+    adb(serial, ["shell", "input", "swipe", str(x), str(y), str(x), str(y), "800"])
+    time.sleep(0.5)
+    print(f"longpressed text={node.get('text')!r} desc={node.get('content-desc')!r} at {x},{y}")
+    return 0
+
+
+def cmd_type(args: argparse.Namespace) -> int:
+    serial = serial_for()
+    if args.clear:
+        adb(serial, ["shell", "input", "keyevent", "KEYCODE_MOVE_END"], check=False)
+        for _ in range(args.clear):
+            adb(serial, ["shell", "input", "keyevent", "KEYCODE_DEL"], check=False)
+    text = args.text
+    if not re.fullmatch(r"[A-Za-z0-9._@%+\- ]*", text):
+        raise ControlError("type 只接受字母、数字和 . _ @ % + - 与空格，避免输入法干扰。")
+    escaped = text.replace(" ", "%s")
+    adb(serial, ["shell", "input", "text", escaped])
+    time.sleep(0.3)
+    print(f"typed {text!r}")
+    return 0
+
+
+def cmd_activate(args: argparse.Namespace) -> int:
+    serial = serial_for()
+    if not on_activation_screen(serial):
+        raise ControlError("当前不在卡密激活页（找不到「激活抢场值守」）。")
+    card_key = args.key or TRIAL_TEST_CARD_KEY
+    activate_with_test_card(serial, card_key)
+    wait_ui(serial, text="今晚值守", timeout=30)
+    wait_ui(serial, desc="自动值守", timeout=15)
+    print(f"activate: OK (卡密 {card_key[:3]}*** 已通过，进入主页)")
+    return 0
+
+
+def cmd_clear_data(args: argparse.Namespace) -> int:
+    """Clear app data like a fresh reinstall; the next open should ask for a card key."""
+    serial = serial_for()
+    adb(serial, ["shell", "am", "force-stop", PACKAGE], timeout=30, check=False)
+    cleared = adb(serial, ["shell", "pm", "clear", PACKAGE], timeout=30, check=False)
+    if cleared.returncode != 0:
+        raise ControlError(f"清除 App 数据失败：{(cleared.stderr or cleared.stdout or '').strip()[:200]}")
+    start = adb(serial, ["shell", "am", "start", "-W", "-n", MAIN_ACTIVITY], timeout=60, check=False)
+    if start.returncode != 0 or "Status: ok" not in (start.stdout or ""):
+        raise ControlError(f"清除数据后重新打开 MainActivity 失败：{(start.stdout or '')}{(start.stderr or '')}")
+    if not wait_activation_or_home(serial, timeout=30):
+        raise ControlError("清除数据后没有出现卡密激活页。")
+    print("clear-data: OK (已清除 App 数据并重新打开，当前停在卡密激活页)")
+    return 0
+
+
+def cmd_key(args: argparse.Namespace) -> int:
+    serial = serial_for()
+    code = args.code
+    if not re.fullmatch(r"KEYCODE_[A-Z0-9_]+", code):
+        raise ControlError("key 只接受 KEYCODE_* 常量，例如 KEYCODE_BACK。")
+    adb(serial, ["shell", "input", "keyevent", code])
+    time.sleep(0.3)
+    print(f"key {code}")
+    return 0
+
+
+def cmd_scroll(args: argparse.Namespace) -> int:
+    serial = serial_for()
+    if args.direction == "down":
+        coords = ["540", "1900", "540", "700"]
+    else:
+        coords = ["540", "700", "540", "1900"]
+    adb(serial, ["shell", "input", "swipe", *coords, str(args.ms)])
+    time.sleep(0.4)
+    print(f"scrolled {args.direction}")
+    return 0
+
+
+def cmd_screenshot(args: argparse.Namespace) -> int:
+    serial = serial_for()
+    active = load_active()
+    out = evidence_dir(active) / safe_name(args.name)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    proc = subprocess.run(
+        [adb_path(), "-s", serial, "exec-out", "screencap", "-p"],
+        timeout=60,
+        capture_output=True,
+    )
+    if proc.returncode != 0 or not proc.stdout.startswith(b"\x89PNG"):
+        raise ControlError("截图失败：" + (proc.stderr or b"no PNG").decode("utf-8", "replace")[:200])
+    out.write_bytes(proc.stdout)
+    print(str(out))
+    return 0
+
+
+def cmd_save_ui(args: argparse.Namespace) -> int:
+    serial = serial_for()
+    active = load_active()
+    out = evidence_dir(active) / safe_name(args.name)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text(dump_xml(serial), encoding="utf-8")
+    print(str(out))
+    return 0
+
+
+def cmd_alarm(args: argparse.Namespace) -> int:
+    serial = serial_for()
+    proc = adb(serial, ["shell", "dumpsys", "alarm"], timeout=30)
+    blocks = []
+    current: list[str] | None = None
+    header_re = re.compile(r"^\s+(?:RTC\w*|ELAPSED\w*) #\d+: Alarm\{")
+    for line in (proc.stdout or "").splitlines():
+        if header_re.match(line):
+            if current is not None:
+                blocks.append(current)
+            current = [line.strip()]
+        elif current is not None:
+            if line.startswith("      ") or line.startswith("        "):
+                current.append(line.strip())
+            elif line.strip() == "":
+                blocks.append(current)
+                current = None
+    if current is not None:
+        blocks.append(current)
+    rows = []
+    for block in blocks:
+        joined = "\n".join(block)
+        if "cn.edu.swun.badminton.action.DUTY_ALARM" in joined:
+            trigger = next((b.split("=", 1)[1] for b in block if b.startswith("triggerTime=")), "?")
+            when = next((b for b in block if b.startswith("type=")), "")
+            rows.append(f"DUTY_ALARM triggerTime={trigger} {when}")
+    rows.sort()
+    if not rows:
+        print("no duty alarms scheduled")
+        return 0
+    for row in rows:
+        print(row)
+    print(f"total={len(rows)}")
+    return 0
+
+
+def cmd_evidence_dir(args: argparse.Namespace) -> int:
+    print(str(evidence_dir()))
+    return 0
+
+
+def cmd_run_id(args: argparse.Namespace) -> int:
+    print(load_active()["run_id"])
+    return 0
+
+
+def _wait_pid_gone(pid: int, timeout: float) -> bool:
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return True
+        except PermissionError:
+            return False
+        time.sleep(0.3)
+    return False
+
+
+def cmd_cleanup(args: argparse.Namespace) -> int:
+    active = load_active(required=False)
+    if not active:
+        print("cleanup: 没有正在运行的验证实例（active.json 不存在）。")
+        return 0
+    serial = active.get("serial") or ""
+    run_id = active.get("run_id")
+    evid = Path(active.get("evidence_dir") or (verify_root() / "evidence" / str(run_id)))
+    scratch_raw = active.get("scratch_dir")
+    scratch = Path(scratch_raw) if scratch_raw else None
+    errors = []
+    if active.get("installed") and serial.startswith("emulator-") and device_state(serial) == "device":
+        adb(serial, ["uninstall", PACKAGE], timeout=60, check=False)
+        adb(serial, ["shell", "am", "force-stop", PACKAGE], timeout=30, check=False)
+    elif not active.get("installed"):
+        print("cleanup: 本次 launch 尚未安装 App，跳过卸载。")
+    if active.get("owned_emulator"):
+        pid = active.get("emulator_pid")
+        try:
+            if serial.startswith("emulator-") and emulator_alive(serial):
+                adb(serial, ["emu", "kill"], timeout=15, check=False)
+            if isinstance(pid, int):
+                if not _wait_pid_gone(pid, 20):
+                    try:
+                        os.kill(pid, signal.SIGTERM)
+                    except ProcessLookupError:
+                        pass
+                    if not _wait_pid_gone(pid, 5):
+                        try:
+                            os.kill(pid, signal.SIGKILL)
+                        except ProcessLookupError:
+                            pass
+        except Exception as exc:
+            errors.append(f"停止模拟器：{exc}")
+    if scratch is not None and scratch.exists():
+        runs_root = (verify_root() / "runs").resolve()
+        resolved = scratch.resolve()
+        if resolved.is_relative_to(runs_root) and resolved != runs_root:
+            shutil.rmtree(resolved, ignore_errors=True)
+    try:
+        active_path().unlink()
+    except FileNotFoundError:
+        pass
+
+    files = sorted(str(p.relative_to(evid)) for p in evid.rglob("*") if p.is_file()) if evid.exists() else []
+    print(f"cleanup: 已停止/卸载验证实例 run_id={run_id}")
+    print(f"cleanup: evidence preserved at {evid} (exists={evid.exists()}, files={len(files)})")
+    for name in files:
+        print(f"  - {name}")
+    if errors:
+        for e in errors:
+            print(f"cleanup warning: {e}", file=sys.stderr)
+        return 1
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
+        prog="control-badminton",
+        description="在一次性 Android 模拟器上启动并驱动 rea-badminton App 的验证工具。",
+    )
+    sub = p.add_subparsers(dest="command", required=True)
+
+    sp = sub.add_parser("launch", help="构建 trialDebug APK、启动模拟器、清空重装并打开 App")
+    sp.add_argument("--run-id", help="自定义运行编号（默认取 VERIFY_RUN_ID 或当前时间）")
+    sp.add_argument("--no-build", action="store_true", help="跳过 gradlew assembleTrialDebug")
+    sp.add_argument("--no-start-emulator", action="store_true", help="要求模拟器已经连接")
+    sp.add_argument(
+        "--use-existing-emulator",
+        action="store_true",
+        help="允许复用已在目标 serial 上运行的模拟器（要求其 AVD 与 VERIFY_AVD 一致）",
+    )
+    sp.set_defaults(func=cmd_launch)
+
+    sp = sub.add_parser("doctor", help="只读检查当前实例是否值得驱动")
+    sp.set_defaults(func=cmd_doctor)
+
+    sp = sub.add_parser("restart", help="强停 App 进程后重新打开（保留本机数据）")
+    sp.set_defaults(func=cmd_restart)
+
+    sp = sub.add_parser("visible", help="列出当前界面可见文本与无障碍描述")
+    sp.set_defaults(func=cmd_visible)
+
+    sp = sub.add_parser("wait", help="等待某个文本/描述出现")
+    g = sp.add_mutually_exclusive_group(required=True)
+    g.add_argument("--text")
+    g.add_argument("--desc")
+    g.add_argument("--contains")
+    sp.add_argument("--timeout", type=float, default=20.0)
+    sp.set_defaults(func=cmd_wait)
+
+    sp = sub.add_parser("tap", help="按文本或无障碍描述点击节点中心")
+    g = sp.add_mutually_exclusive_group(required=True)
+    g.add_argument("--text")
+    g.add_argument("--desc")
+    g.add_argument("--contains")
+    sp.add_argument("--index", type=int, default=0)
+    sp.set_defaults(func=cmd_tap)
+
+    sp = sub.add_parser("longpress", help="按文本或无障碍描述长按节点中心")
+    g = sp.add_mutually_exclusive_group(required=True)
+    g.add_argument("--text")
+    g.add_argument("--desc")
+    g.add_argument("--contains")
+    sp.add_argument("--index", type=int, default=0)
+    sp.set_defaults(func=cmd_longpress)
+
+    sp = sub.add_parser("type", help="向当前焦点输入框键入文本")
+    sp.add_argument("--text", required=True)
+    sp.add_argument("--clear", type=int, default=0, help="先按退格键删除 N 个字符")
+    sp.set_defaults(func=cmd_type)
+
+    sp = sub.add_parser("activate", help="在卡密激活页输入卡密并提交（默认测试专用卡密）")
+    sp.add_argument("--key", help="要输入的卡密；默认测试版测试专用卡密")
+    sp.set_defaults(func=cmd_activate)
+
+    sp = sub.add_parser("clear-data", help="清除 App 数据并重开，确认出现首次卡密激活页")
+    sp.set_defaults(func=cmd_clear_data)
+
+    sp = sub.add_parser("key", help="发送按键，如 KEYCODE_BACK")
+    sp.add_argument("--code", required=True)
+    sp.set_defaults(func=cmd_key)
+
+    sp = sub.add_parser("scroll", help="向下或向上滚动一屏")
+    sp.add_argument("direction", choices=["down", "up"])
+    sp.add_argument("--ms", type=int, default=300)
+    sp.set_defaults(func=cmd_scroll)
+
+    sp = sub.add_parser("screenshot", help="截图到本次证据目录")
+    sp.add_argument("--name", required=True)
+    sp.set_defaults(func=cmd_screenshot)
+
+    sp = sub.add_parser("save-ui", help="把当前界面层级 XML 存到本次证据目录")
+    sp.add_argument("--name", required=True)
+    sp.set_defaults(func=cmd_save_ui)
+
+    sp = sub.add_parser("alarm", help="只读列出 App 排好的 DUTY_ALARM 闹钟")
+    sp.set_defaults(func=cmd_alarm)
+
+    sp = sub.add_parser("evidence-dir", help="打印本次证据目录")
+    sp.set_defaults(func=cmd_evidence_dir)
+
+    sp = sub.add_parser("run-id", help="打印本次运行编号")
+    sp.set_defaults(func=cmd_run_id)
+
+    sp = sub.add_parser("cleanup", help="卸载验证包、停止本次启动的模拟器并删除临时状态（保留证据）")
+    sp.set_defaults(func=cmd_cleanup)
+    return p
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    try:
+        return args.func(args)
+    except ControlError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    except KeyboardInterrupt:
+        return 130
+
+
+if __name__ == "__main__":
+    sys.exit(main())

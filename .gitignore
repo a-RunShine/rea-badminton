@@ -1,0 +1,37 @@
+tools/node_modules/
+work/chrome-profile/
+
+.env
+.env.*
+**/token.txt
+**/token-*.txt
+**/run.lock
+work/booking/secrets/
+work/booking/data/
+# worktree 里指向主仓库的符号链接（同上两项，去掉结尾斜杠才能匹配链接）
+work/booking/secrets
+work/booking/data
+__pycache__/
+*.pyc
+
+# 签名材料，不进仓库
+local.properties
+keystore.properties
+release-signing.properties
+*.jks
+*.keystore
+
+# 浏览器登录数据，体积大且含登录态
+work/booking-chrome/
+work/booking-edge/
+
+.DS_Store
+
+# 本地界面草稿，不进仓库
+.oil-ui/
+work/app/prototype/
+
+# 卡密服务的数据库和运行日志，不进仓库
+work/cardkey/*.db
+work/cardkey/*.db-*
+work/cardkey/*.log
