@@ -89,7 +89,8 @@ RELEASE_KEYSTORE_PROPERTIES=$HOME/orca/rea-run/keystore.properties \
   - 网络不可用 / 非 200 / 响应不合法 / 未知 reason → 不清本机激活状态，显示「暂时无法验证，请检查网络后重试」和「重试」按钮；恢复网络后重试或重开可进，不永久锁死，也不算输错。
 - **响应 reason**：激活和复查都可能有 `invalid`、`disabled`；激活另有 `bound`（卡已绑定另一台手机，提示「这张卡密已在另一台手机上激活。要换手机请在后台解绑后再输入」并计一次失败）；复查另有 `revoked`（本机绑定已失效）。未知 reason 一律按「暂时无法验证」处理。
 - **HTTPS 与证书**：客户端只信任随包的公开证书 `res/raw/cardkey_cert.pem`
-  （自签，SAN=IP:47.108.21.100），
+  （公开证书随包放在 `res/raw/cardkey_cert.pem`，与卡密平台服务器
+  `https://47.108.21.100:8443` 正在用的证书同一张；来源见私有仓库 `a-RunShine/cardkey-platform`），
   保留 OkHttp 默认的主机名校验，不信任系统证书库，也不接受其他证书。
 - **本地记录**：`SharedPreferences` 文件 `cardkey` 保存 `install_id`（随机 UUID）、
   `activated` 和 `serial`（只存序号，不存明文卡密），写入用 `commit()`。激活成功后

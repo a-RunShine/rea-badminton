@@ -6,7 +6,6 @@
 #
 # - 每次推送：跑 tools/check-public-tree.sh（公开仓库防泄露检查）。
 # - work/booking 有改动：跑 Python 单测（优先 python3.12，避免本机默认 3.9 的已知假失败）。
-# - work/cardkey 有改动：跑卡密单测。
 # - work/app/android 有改动：跑 tools/check.sh（两个风味单测、两个 debug 包、风味检查）。
 #
 # 应急跳过：git push --no-verify
@@ -44,10 +43,8 @@ $(git diff --name-only HEAD 2>/dev/null || true)"
 
 run_python=0
 run_android=0
-run_cardkey=0
 echo "$changed" | grep -q '^work/booking/' && run_python=1 || true
 echo "$changed" | grep -q '^work/app/android/' && run_android=1 || true
-echo "$changed" | grep -q '^work/cardkey/' && run_cardkey=1 || true
 
 # 公开仓库防泄露检查：每次推送都跑。
 if [ -x "$root/tools/check-public-tree.sh" ]; then
@@ -75,15 +72,6 @@ if [ "$run_python" = "1" ]; then
     fi
 fi
 
-if [ "$run_cardkey" = "1" ]; then
-    if [ -n "$python_bin" ]; then
-        echo "推送前检查：work/cardkey 单测（$python_bin）"
-        (cd "$root/work/cardkey" && "$python_bin" -m unittest)
-    else
-        echo "推送前检查：找不到 python3，跳过 work/cardkey 单测" >&2
-    fi
-fi
-
 if [ "$run_android" = "1" ]; then
     sdk=${ANDROID_HOME:-${ANDROID_SDK_ROOT:-$HOME/Library/Android/sdk}}
     if [ -x "$root/work/app/android/tools/check.sh" ] && [ -d "$sdk" ]; then
@@ -94,7 +82,7 @@ if [ "$run_android" = "1" ]; then
     fi
 fi
 
-if [ "$run_python" = "0" ] && [ "$run_android" = "0" ] && [ "$run_cardkey" = "0" ]; then
+if [ "$run_python" = "0" ] && [ "$run_android" = "0" ]; then
     echo "推送前检查：这次改动不涉及单测目录"
 fi
 

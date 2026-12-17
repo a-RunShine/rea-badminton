@@ -17,8 +17,6 @@ jobs:
           python-version: "3.12"
       - name: 构造数据单测
         run: cd work/booking && python3 -m unittest
-      - name: 卡密存储单测
-        run: cd work/cardkey && python3 -m unittest
 
   android:
     runs-on: ubuntu-latest

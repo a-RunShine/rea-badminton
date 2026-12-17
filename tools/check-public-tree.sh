@@ -30,9 +30,6 @@ for p in \
     .claude/skills/verify-badminton/SKILL.md \
     .githooks/pre-push \
     work/booking/grab.py \
-    work/cardkey/server.py \
-    work/cardkey/server-cert.pem \
-    work/cardkey/rea-cardkey \
     work/app/android/app/src/main/java/cn/edu/swun/badminton/MainActivity.kt \
     work/app/android/app/src/main/java/cn/edu/swun/badminton/cardkey/CardKeyActivation.kt \
     work/app/android/tools/check.sh
@@ -84,9 +81,6 @@ while IFS= read -r f; do
             ;;
         *.keystore|*.jks)
             report "禁止提交签名密钥库：$f"
-            ;;
-        work/cardkey/*.db|work/cardkey/*.db-*|work/cardkey/*.key)
-            report "禁止提交卡密数据库/密钥：$f"
             ;;
         server.key|*/server.key)
             report "禁止提交 server.key：$f"
