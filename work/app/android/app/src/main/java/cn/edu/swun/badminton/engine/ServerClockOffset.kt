@@ -18,6 +18,9 @@ fun interface ClockOffsetSampler {
  * - 偏移 = 服务端时间 − 本机时间；正数表示本机慢。
  * - 每个样本都带往返耗时；往返超过 500 毫秒的丢弃，取剩下样本的中位数。
  *   首个请求常被 DNS 拖慢，不丢会算出错好几秒的偏移。
+ * - 没有样本落在 500 毫秒以内时（整条网络都慢），退回往返最短的那个样本，
+ *   而不是放弃校准：`Date` 精度只有 1 秒，最慢那次往返再长也远小于
+ *   本机钟偏掉的几秒；一个快慢已知的样本比「按本机钟跑」更接近服务端时间。
  */
 object ServerClockOffset {
     const val SAMPLES = 3
@@ -32,17 +35,23 @@ object ServerClockOffset {
         return serverMillis - localMillis
     }
 
-    /** 丢弃往返过慢的样本，取中间偏上的那个；没有合格样本返回 null。 */
+    /**
+     * 优先取往返不超过 [maxRttMillis] 的样本的中间偏上值；
+     * 一个都没有时退回往返最短的样本（同样取其中间偏上值）；样本为空返回 null。
+     */
     fun medianOffset(
         samples: List<Sample>,
         maxRttMillis: Long = MAX_RTT_MILLIS,
     ): Long? {
-        val good = samples
-            .filter { it.roundTripMillis <= maxRttMillis }
-            .map { it.offsetMillis }
-            .sorted()
-        if (good.isEmpty()) return null
-        return good[good.size / 2]
+        val fast = samples.filter { it.roundTripMillis <= maxRttMillis }
+        val chosen = if (fast.isNotEmpty()) {
+            fast
+        } else {
+            val minRtt = samples.minOfOrNull { it.roundTripMillis } ?: return null
+            samples.filter { it.roundTripMillis == minRtt }
+        }
+        val offsets = chosen.map { it.offsetMillis }.sorted()
+        return offsets[offsets.size / 2]
     }
 
     private fun parseDateMillis(text: String): Long? {

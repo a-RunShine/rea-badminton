@@ -62,12 +62,17 @@ class ServerClockOffsetTest {
     }
 
     @Test
-    fun `no sample inside the round trip limit means uncalibrated`() {
+    fun `all slow samples fall back to the lowest round trip sample`() {
         val samples = listOf(
             ServerClockOffset.Sample(offsetMillis = 1_000L, roundTripMillis = 600L),
             ServerClockOffset.Sample(offsetMillis = 2_000L, roundTripMillis = 900L),
         )
 
-        assertNull(ServerClockOffset.medianOffset(samples))
+        assertEquals(1_000L, ServerClockOffset.medianOffset(samples))
+    }
+
+    @Test
+    fun `no samples at all means uncalibrated`() {
+        assertNull(ServerClockOffset.medianOffset(emptyList()))
     }
 }
