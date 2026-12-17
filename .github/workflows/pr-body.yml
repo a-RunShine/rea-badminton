@@ -11,15 +11,25 @@ jobs:
     permissions:
       contents: read
     steps:
+      # 只检出 base 分支提交里的检查脚本，不执行 PR 自己带的那份，
+      # 避免 PR 改坏检查逻辑来绕过正文校验。
       - uses: actions/checkout@v4
         with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          sparse-checkout: work/prbody
           persist-credentials: false
 
-      # 正文来自事件负载，经环境变量落脚到临时文件，不经过 shell 插值。
+      # 正文通过只读 API 获取，经环境变量写临时文件，不经过 shell 插值。
       - name: 校验 PR 正文模板
         env:
-          PR_BODY: ${{ github.event.pull_request.body }}
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
         run: |
+          if [ ! -f work/prbody/check_pr_body.py ]; then
+            echo "base 分支缺少 work/prbody/check_pr_body.py，无法校验 PR 正文；不会改用 PR 里的脚本。" >&2
+            exit 1
+          fi
           body=$(mktemp)
-          printf '%s' "$PR_BODY" > "$body"
+          gh api "repos/$REPO/pulls/$PR_NUMBER" --jq .body > "$body"
           python3 -I work/prbody/check_pr_body.py "$body"
