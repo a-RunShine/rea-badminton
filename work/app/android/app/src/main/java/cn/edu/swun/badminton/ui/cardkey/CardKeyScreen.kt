@@ -47,10 +47,11 @@ import kotlinx.coroutines.launch
 fun CardKeyScreen(
     activation: CardKeyActivation,
     onActivated: () -> Unit,
+    initialMessage: String? = null,
 ) {
     var input by remember { mutableStateOf("") }
     var submitting by remember { mutableStateOf(false) }
-    var message by remember { mutableStateOf<String?>(null) }
+    var message by remember { mutableStateOf(initialMessage) }
     var cooldownSeconds by remember { mutableIntStateOf(activation.cooldownRemainingSeconds()) }
     val scope = rememberCoroutineScope()
     val focusManager = LocalFocusManager.current
@@ -96,7 +97,7 @@ fun CardKeyScreen(
         )
         Spacer(Modifier.height(8.dp))
         Text(
-            text = "输入卡密后开始使用。激活一次，以后打开不用再验证。",
+            text = "输入卡密后开始使用。每次打开会联网复查一次，确认卡密仍然有效。",
             color = AppColors.Ink2,
             fontSize = 14.sp,
             lineHeight = 21.sp,
@@ -176,5 +177,69 @@ fun CardKeyScreen(
             )
         }
         Spacer(Modifier.height(24.dp))
+    }
+}
+
+/** 启动复查期间的全屏加载页：不显示主界面和底部页签。 */
+@Composable
+fun CardKeyVerifyingScreen() {
+    BackHandler {}
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(AppColors.Bg)
+            .statusBarsPadding()
+            .padding(horizontal = 16.dp),
+    ) {
+        Spacer(Modifier.height(72.dp))
+        Text(
+            text = "正在验证卡密…",
+            color = AppColors.Ink,
+            fontSize = 20.sp,
+            lineHeight = 28.sp,
+            fontWeight = FontWeight.Bold,
+            modifier = Modifier.padding(horizontal = 4.dp),
+        )
+    }
+}
+
+/** 启动复查网络不可用/响应异常：保留本机激活状态，只给提示和重试按钮。 */
+@Composable
+fun CardKeyRetryScreen(
+    message: String,
+    onRetry: () -> Unit,
+) {
+    BackHandler {}
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(AppColors.Bg)
+            .statusBarsPadding()
+            .padding(horizontal = 16.dp),
+    ) {
+        Spacer(Modifier.height(72.dp))
+        Text(
+            text = "暂时无法验证",
+            color = AppColors.Ink,
+            fontSize = 24.sp,
+            lineHeight = 32.sp,
+            fontWeight = FontWeight.Bold,
+            modifier = Modifier.padding(horizontal = 4.dp),
+        )
+        Spacer(Modifier.height(12.dp))
+        Text(
+            text = message,
+            color = AppColors.Alert,
+            fontSize = 14.sp,
+            lineHeight = 21.sp,
+            modifier = Modifier.padding(horizontal = 4.dp),
+        )
+        Spacer(Modifier.height(20.dp))
+        PrimaryButton(
+            text = "重试",
+            enabled = true,
+            modifier = Modifier.semantics { contentDescription = "重试" },
+            onClick = onRetry,
+        )
     }
 }

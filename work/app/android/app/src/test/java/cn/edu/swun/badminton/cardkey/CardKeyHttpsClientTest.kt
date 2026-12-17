@@ -64,14 +64,14 @@ class CardKeyHttpsClientTest {
 
             assertEquals(
                 CardKeyOutcome.Valid("0022"),
-                client.activate("REA0022ABCDEFGH", "install-1"),
+                client.activate("REA0022ABCDEFGH", "install-1", "Pixel 6"),
             )
 
             val recorded = server.takeRequest()
             assertEquals("POST", recorded.method)
-            assertEquals("/api/v1/activate", recorded.path)
+            assertEquals("/api/v1/rea/activate", recorded.path)
             assertEquals(
-                """{"card_key":"REA0022ABCDEFGH","install_id":"install-1"}""",
+                """{"card_key":"REA0022ABCDEFGH","install_id":"install-1","device_name":"Pixel 6"}""",
                 recorded.body.readUtf8(),
             )
             assertTrue(recorded.getHeader("Content-Type")!!.startsWith("application/json"))
@@ -146,6 +146,63 @@ class CardKeyHttpsClientTest {
             throw AssertionError("client certificates should be rejected")
         } catch (expected: java.security.cert.CertificateException) {
             // ok
+        }
+    }
+
+    @Test
+    fun `verify posts only install id to the rea verify path`() = runBlocking {
+        val server = server("cardkey/localhost-server.p12") {
+            MockResponse().setResponseCode(200).setBody("""{"valid":true,"serial":"0022"}""")
+        }
+        try {
+            val client = pinnedClient(server, resource("cardkey/localhost-cert.pem"))
+
+            assertEquals(CardKeyOutcome.Valid("0022"), client.verify("install-1"))
+
+            val recorded = server.takeRequest()
+            assertEquals("POST", recorded.method)
+            assertEquals("/api/v1/rea/verify", recorded.path)
+            assertEquals("""{"install_id":"install-1"}""", recorded.body.readUtf8())
+        } finally {
+            server.shutdown()
+        }
+    }
+
+    @Test
+    fun `device name is optional and cleaned before sending`() = runBlocking {
+        val server = server("cardkey/localhost-server.p12") {
+            MockResponse().setResponseCode(200).setBody("""{"valid":true,"serial":"0022"}""")
+            MockResponse().setResponseCode(200).setBody("""{"valid":true,"serial":"0022"}""")
+            MockResponse().setResponseCode(200).setBody("""{"valid":true,"serial":"0022"}""")
+            MockResponse().setResponseCode(200).setBody("""{"valid":true,"serial":"0022"}""")
+        }
+        try {
+            val client = pinnedClient(server, resource("cardkey/localhost-cert.pem"))
+
+            client.activate("REA0022ABCDEFGH", "install-1", null)
+            assertEquals(
+                """{"card_key":"REA0022ABCDEFGH","install_id":"install-1"}""",
+                server.takeRequest().body.readUtf8(),
+            )
+
+            client.activate("REA0022ABCDEFGH", "install-1", "  Pixel\n6\t \r\n")
+            assertEquals(
+                """{"card_key":"REA0022ABCDEFGH","install_id":"install-1","device_name":"Pixel6"}""",
+                server.takeRequest().body.readUtf8(),
+            )
+
+            client.activate("REA0022ABCDEFGH", "install-1", " \t\n ")
+            assertEquals(
+                """{"card_key":"REA0022ABCDEFGH","install_id":"install-1"}""",
+                server.takeRequest().body.readUtf8(),
+            )
+
+            val longName = "A".repeat(150)
+            client.activate("REA0022ABCDEFGH", "install-1", longName)
+            val sent = server.takeRequest().body.readUtf8()
+            assertTrue(sent.contains("\"device_name\":\"" + "A".repeat(100) + "\""))
+        } finally {
+            server.shutdown()
         }
     }
 }

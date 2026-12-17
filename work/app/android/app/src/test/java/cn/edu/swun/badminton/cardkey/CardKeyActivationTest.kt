@@ -22,9 +22,23 @@ class CardKeyActivationTest {
 
     private class FakeClient(var outcome: CardKeyOutcome) : CardKeyClient {
         val calls = mutableListOf<Pair<String, String>>()
-        override suspend fun activate(cardKey: String, installId: String): CardKeyOutcome {
+        val deviceNames = mutableListOf<String?>()
+        val verifyCalls = mutableListOf<String>()
+        var verifyOutcome: CardKeyOutcome = CardKeyOutcome.Valid("0022")
+
+        override suspend fun activate(
+            cardKey: String,
+            installId: String,
+            deviceName: String?,
+        ): CardKeyOutcome {
             calls += cardKey to installId
+            deviceNames += deviceName
             return outcome
+        }
+
+        override suspend fun verify(installId: String): CardKeyOutcome {
+            verifyCalls += installId
+            return verifyOutcome
         }
     }
 
@@ -58,6 +72,18 @@ class CardKeyActivationTest {
         assertEquals(
             CardKeyOutcome.Disabled,
             CardKeyResponseParser.parse(200, """{"valid":false,"reason":"disabled"}"""),
+        )
+    }
+
+    @Test
+    fun `parse bound and revoked reasons`() {
+        assertEquals(
+            CardKeyOutcome.Bound,
+            CardKeyResponseParser.parse(200, """{"valid":false,"reason":"bound"}"""),
+        )
+        assertEquals(
+            CardKeyOutcome.Revoked,
+            CardKeyResponseParser.parse(200, """{"valid":false,"reason":"revoked"}"""),
         )
     }
 
@@ -196,5 +222,156 @@ class CardKeyActivationTest {
         assertEquals(CardKeyActivation.Result.Failed("卡密无效，请检查后重试"), result)
         assertEquals(listOf("REATEST00000001" to "install-1"), client.calls)
         assertFalse(store.state.activated)
+    }
+
+    @Test
+    fun `bound gives a clear message and counts as a failure`() = runBlocking {
+        val store = MemoryStore()
+        val client = FakeClient(CardKeyOutcome.Bound)
+        val activation = CardKeyActivation(store, client, testCardKeys = null)
+
+        val result = activation.activate("REA-0000-AAAA-BBBB")
+
+        assertEquals(
+            CardKeyActivation.Result.Failed("这张卡密已在另一台手机上激活。要换手机请在后台解绑后再输入"),
+            result,
+        )
+        assertFalse(store.state.activated)
+    }
+
+    @Test
+    fun `five bound failures also trigger the cooldown`() = runBlocking {
+        val now = 1_000L
+        val store = MemoryStore()
+        val client = FakeClient(CardKeyOutcome.Bound)
+        val activation = CardKeyActivation(store, client, clock = { now }, testCardKeys = null)
+
+        repeat(4) { activation.activate("REA-0000-AAAA-BBBB") }
+        assertEquals(0, activation.cooldownRemainingSeconds(now))
+        val fifth = activation.activate("REA-0000-AAAA-BBBB") as CardKeyActivation.Result.Failed
+        assertEquals(30, fifth.coolingDownSeconds)
+    }
+
+    @Test
+    fun `activate passes the device name and defaults to none`() = runBlocking {
+        val store = MemoryStore()
+        val client = FakeClient(CardKeyOutcome.Valid("0022"))
+        val named = CardKeyActivation(store, client, testCardKeys = null, deviceName = { "Pixel 6" })
+        named.activate("REA-0022-ABCD-EFGH")
+        assertEquals(listOf<String?>("Pixel 6"), client.deviceNames)
+
+        val nullClient = FakeClient(CardKeyOutcome.Valid("0022"))
+        val unnamed = CardKeyActivation(MemoryStore(), nullClient, testCardKeys = null)
+        unnamed.activate("REA-0022-ABCD-EFGH")
+        assertEquals(listOf<String?>(null), nullClient.deviceNames)
+    }
+
+    @Test
+    fun `verify skips when not activated and when local test card is active`() = runBlocking {
+        val inactive = MemoryStore()
+        val inactiveClient = FakeClient(CardKeyOutcome.Valid("0022"))
+        assertEquals(
+            CardKeyActivation.VerifyResult.Skipped,
+            CardKeyActivation(inactive, inactiveClient, testCardKeys = null).verifyOnOpen(),
+        )
+        assertTrue(inactiveClient.verifyCalls.isEmpty())
+
+        val trialStore = MemoryStore(CardKeyState("install-1", activated = true, serial = "TEST"))
+        val trialClient = FakeClient(CardKeyOutcome.Revoked)
+        assertEquals(
+            CardKeyActivation.VerifyResult.Skipped,
+            CardKeyActivation(trialStore, trialClient, testCardKeys = FakeTestKeys()).verifyOnOpen(),
+        )
+        assertTrue(trialClient.verifyCalls.isEmpty())
+        assertTrue(trialStore.state.activated)
+    }
+
+    @Test
+    fun `verify valid keeps activation and updates serial`() = runBlocking {
+        val store = MemoryStore(CardKeyState("install-1", activated = true, serial = "0022"))
+        val client = FakeClient(CardKeyOutcome.Unreachable).apply { verifyOutcome = CardKeyOutcome.Valid("0023") }
+        val activation = CardKeyActivation(store, client, testCardKeys = null)
+
+        assertEquals(CardKeyActivation.VerifyResult.Valid("0023"), activation.verifyOnOpen())
+        assertEquals(listOf("install-1"), client.verifyCalls)
+        assertEquals(CardKeyState("install-1", activated = true, serial = "0023"), store.state)
+        assertTrue(activation.isActivated())
+    }
+
+    @Test
+    fun `verify revoked or invalid clears local activation and sends back to card key page`() = runBlocking {
+        for (outcome in listOf(CardKeyOutcome.Revoked, CardKeyOutcome.Invalid)) {
+            val store = MemoryStore(CardKeyState("install-1", activated = true, serial = "0022"))
+            val client = FakeClient(CardKeyOutcome.Unreachable).apply { verifyOutcome = outcome }
+            val activation = CardKeyActivation(store, client, testCardKeys = null)
+
+            val result = activation.verifyOnOpen()
+
+            assertEquals(
+                CardKeyActivation.VerifyResult.Revoked("这张卡密已失效（可能已在后台解绑），请重新输入卡密"),
+                result,
+            )
+            assertEquals(CardKeyState("install-1", activated = false, serial = null), store.state)
+            assertFalse(activation.isActivated())
+        }
+    }
+
+    @Test
+    fun `verify disabled clears local activation with disabled message`() = runBlocking {
+        val store = MemoryStore(CardKeyState("install-1", activated = true, serial = "0022"))
+        val client = FakeClient(CardKeyOutcome.Unreachable).apply { verifyOutcome = CardKeyOutcome.Disabled }
+        val activation = CardKeyActivation(store, client, testCardKeys = null)
+
+        assertEquals(
+            CardKeyActivation.VerifyResult.Disabled("这张卡密已停用"),
+            activation.verifyOnOpen(),
+        )
+        assertEquals(CardKeyState("install-1", activated = false, serial = null), store.state)
+    }
+
+    @Test
+    fun `verify network error keeps local activation does not count as failure and can retry`() = runBlocking {
+        val store = MemoryStore(CardKeyState("install-1", activated = true, serial = "0022"))
+        val client = FakeClient(CardKeyOutcome.Unreachable).apply { verifyOutcome = CardKeyOutcome.Unreachable }
+        val activation = CardKeyActivation(store, client, testCardKeys = null)
+
+        repeat(6) {
+            assertEquals(
+                CardKeyActivation.VerifyResult.Unreachable("暂时无法验证，请检查网络后重试"),
+                activation.verifyOnOpen(),
+            )
+        }
+        assertEquals(CardKeyState("install-1", activated = true, serial = "0022"), store.state)
+        assertEquals(0, activation.cooldownRemainingSeconds())
+        assertEquals(6, client.verifyCalls.size)
+
+        // 网络恢复后重试通过。
+        client.verifyOutcome = CardKeyOutcome.Valid("0022")
+        assertEquals(CardKeyActivation.VerifyResult.Valid("0022"), activation.verifyOnOpen())
+        assertTrue(activation.isActivated())
+    }
+
+    @Test
+    fun `verify unknown reason is treated as unreachable and keeps local activation`() = runBlocking {
+        val store = MemoryStore(CardKeyState("install-1", activated = true, serial = "0022"))
+        val outcome = CardKeyResponseParser.parse(200, """{"valid":false,"reason":"something_new"}""")
+        val client = FakeClient(CardKeyOutcome.Unreachable).apply { verifyOutcome = outcome }
+        val activation = CardKeyActivation(store, client, testCardKeys = null)
+
+        assertEquals(
+            CardKeyActivation.VerifyResult.Unreachable("暂时无法验证，请检查网络后重试"),
+            activation.verifyOnOpen(),
+        )
+        assertTrue(store.state.activated)
+        assertEquals("0022", store.state.serial)
+    }
+
+    @Test
+    fun `device name sanitizer removes control chars trims and truncates to 100`() {
+        assertEquals("Pixel6", CardKeyDeviceName.sanitize("  Pixel\n6\r\t "))
+        assertEquals(null, CardKeyDeviceName.sanitize(null))
+        assertEquals(null, CardKeyDeviceName.sanitize(""))
+        assertEquals(null, CardKeyDeviceName.sanitize(" \n\t "))
+        assertEquals("A".repeat(100), CardKeyDeviceName.sanitize("A".repeat(150)))
     }
 }
