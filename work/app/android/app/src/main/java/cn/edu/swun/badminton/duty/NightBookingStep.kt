@@ -9,13 +9,22 @@ import cn.edu.swun.badminton.engine.LoginProbe
 import cn.edu.swun.badminton.engine.NightMetronome
 import cn.edu.swun.badminton.engine.ParallelRoundBooker
 import cn.edu.swun.badminton.engine.QueryBeat
+import cn.edu.swun.badminton.engine.RoundReport
 import cn.edu.swun.badminton.engine.SessionsQueryScheduler
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.joinAll
+import kotlinx.coroutines.launch
 
 /**
  * 前台服务里的抢场循环：复用 #12 的共享节拍、查场调度器和并行下单器。
  *
  * 每 [step] 走一拍查场；在 17:59:50~18:05 的下单窗口内，把最新快照交给
- * 并行下单器跑一轮。所有请求都在 [step] 内完成，返回时已经落库。
+ * 并行下单器分配一轮，然后把提交放到后台协程里跑：步骤本身不等回包，
+ * 所以某一轮下单在途（哪怕某个账号慢 10 秒）也不会停掉查场节拍。
+ * 收工时 [drain] 等在途轮次全部回包落库；取消运行协程会连带取消这些后台单。
  *
  * 抢场上限在每一拍开头现读（上限 + 目标日期已订场次数），到顶就不再查场、
  * 不再下单；用户运行中调低上限，下一拍就收工。
@@ -41,7 +50,9 @@ class NightBookingStep(
     private val targetDate: String by lazy {
         DutySchedule.targetDate(clock.nowMillis(), offsetMillis())
     }
+    /** 后台轮次结算时会写入，步骤循环同时会读；用同步集合包住。 */
     private val retiredAccountIds = mutableSetOf<String>()
+    private val launchedRounds = mutableListOf<Job>()
 
     private var probed = false
     private var maxSessions = DEFAULT_MAX_SESSIONS
@@ -73,17 +84,11 @@ class NightBookingStep(
 
         val nowMillis = clock.nowMillis()
         if (!BookingWindow.isOpen(nowMillis + offsetMillis())) return
-        // 错开发射会把最后一单推迟几秒；临近 18:05 就不再开新一轮，
-        // 保证“18:05 之后不再发新请求”，而不是让最后一单越过收工点。
-        val endAt = DutySchedule.atSecondOfDay(
-            nowMillis,
-            DutySchedule.BOOKING_END_SECOND_OF_DAY,
-            offsetMillis(),
-        )
-        if (nowMillis + STAGGER_MARGIN_MILLIS >= endAt) return
 
         val available = scheduler.availableAccounts()
-            .filterNot { it.id in retiredAccountIds }
+            .filterNot { id ->
+                synchronized(retiredAccountIds) { id.id in retiredAccountIds }
+            }
         if (available.isEmpty()) return
 
         // 关掉的账号只是不提交订单，仍然留在查场轮换里；全关等于全部可下单。
@@ -96,7 +101,9 @@ class NightBookingStep(
             ruleMaxSessions = maxSessions,
         ) ?: return
 
-        val report = roundBooker.runRound(
+        // 分配同步完成（在途账号/场次/额度当场登记），提交异步执行：
+        // 本步骤立刻返回，下一拍照常查场。
+        val round = roundBooker.startRound(
             accounts = plan.accounts,
             date = targetDate,
             maxSessions = plan.perOrderLimit,
@@ -104,18 +111,28 @@ class NightBookingStep(
             totalBudget = plan.budget,
             preference = preference(),
             accountDailyLimit = maxSessions,
-        )
-        if (report.submissions.isEmpty()) return
+        ) ?: return
 
-        report.retiredAccountIds.forEach { accountId ->
-            retiredAccountIds += accountId
-            scheduler.markInvalid(accountId)
+        // 挂在运行协程下面：运行被取消（用户关开关）时在途单一起取消。
+        val job = CoroutineScope(currentCoroutineContext()).launch(start = CoroutineStart.UNDISPATCHED) {
+            val report = round.await()
+            applyReport(report)
         }
-        report.authExpiredAccountIds.forEach { scheduler.markInvalid(it) }
+        launchedRounds += job
+        launchedRounds.removeAll { it.isCompleted }
     }
 
     override suspend fun drain() {
+        launchedRounds.toList().joinAll()
         roundBooker.awaitIdle()
+    }
+
+    private suspend fun applyReport(report: RoundReport) {
+        report.retiredAccountIds.forEach { accountId ->
+            synchronized(retiredAccountIds) { retiredAccountIds += accountId }
+            scheduler.markInvalid(accountId)
+        }
+        report.authExpiredAccountIds.forEach { scheduler.markInvalid(it) }
     }
 
     /** 现算，不缓存：最后一轮刚好订满时，收工检查也要能看到。 */
@@ -134,8 +151,5 @@ class NightBookingStep(
 
     private companion object {
         const val DEFAULT_MAX_SESSIONS = 3
-
-        /** 一整轮错开发射最长约一个 gap（5.6 秒），收工前留出这么多余量。 */
-        const val STAGGER_MARGIN_MILLIS = SessionsQueryScheduler.DEFAULT_GAP_MILLIS
     }
 }

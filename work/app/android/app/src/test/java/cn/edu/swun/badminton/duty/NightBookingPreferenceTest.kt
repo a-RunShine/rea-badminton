@@ -112,6 +112,7 @@ class NightBookingPreferenceTest {
         )
 
         step.step()
+        step.drain()
         assertEquals(1, api.reserveRequests.size)
         assertTrue(
             "第一拍应按排除 19 点的偏好下单，实际=${api.reserveRequests.single().sessionIds}",
@@ -129,6 +130,7 @@ class NightBookingPreferenceTest {
         )
         clock.now += 5_600
         step.step()
+        step.drain()
 
         assertEquals(2, api.reserveRequests.size)
         assertTrue(
@@ -166,6 +168,7 @@ class NightBookingPreferenceTest {
         )
 
         step.step()
+        step.drain()
 
         assertEquals(1, api.reserveRequests.size)
         assertEquals(1, api.reserveRequests.single().sessionIds.size)

@@ -61,8 +61,8 @@ fun interface DutyCoordinatorAlarms {
  *   确定性地取消旧等待并推进或回到 Idle，不再靠外部单实例布尔锁挡请求。
  * - 不依赖 Android Service / AlarmManager / Context / PowerManager：
  *   时间、等待、闹钟撤销、账号检查与重登、抢场循环、通知与日志全部注入。
- * - [Booking] 的每一步本身是原子的（step 返回时本轮请求已回包落库），
- *   所以停止时直接取消步间等待就是安全退出，不需要额外等回包。
+ * - [Booking] 的每一拍只推进查场并把一轮下单发出去，提交可以在后台在途；
+ *   取消当前协程时未结算的在途单一起取消，收工由 [DutyBookingStep.drain] 等在途回包。
  *
  * 调用方提供 [scope]（线上用前台服务的 scope，单测用 TestScope）。
  * 子任务失败只记日志并回到 Idle，不连累调用方的 scope。
