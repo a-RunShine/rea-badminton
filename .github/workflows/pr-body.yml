@@ -1,0 +1,25 @@
+name: PR Body
+
+on:
+  pull_request:
+    types: [opened, edited, synchronize, reopened]
+
+jobs:
+  pr-body:
+    name: PR 正文
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      # 正文来自事件负载，经环境变量落脚到临时文件，不经过 shell 插值。
+      - name: 校验 PR 正文模板
+        env:
+          PR_BODY: ${{ github.event.pull_request.body }}
+        run: |
+          body=$(mktemp)
+          printf '%s' "$PR_BODY" > "$body"
+          python3 -I work/prbody/check_pr_body.py "$body"
