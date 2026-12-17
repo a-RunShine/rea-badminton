@@ -56,13 +56,30 @@ class CardKeyHttpsClient(
     private val client: OkHttpClient,
     private val baseUrl: String = DEFAULT_BASE_URL,
 ) : CardKeyClient {
-    override suspend fun activate(cardKey: String, installId: String): CardKeyOutcome {
+    override suspend fun activate(
+        cardKey: String,
+        installId: String,
+        deviceName: String?,
+    ): CardKeyOutcome {
+        val cleanedDeviceName = CardKeyDeviceName.sanitize(deviceName)
         val body = buildJsonObject {
             put("card_key", cardKey)
             put("install_id", installId)
+            if (cleanedDeviceName != null) put("device_name", cleanedDeviceName)
         }.toString().toRequestBody(JSON_MEDIA)
+        return post(ACTIVATE_PATH, body)
+    }
+
+    override suspend fun verify(installId: String): CardKeyOutcome {
+        val body = buildJsonObject {
+            put("install_id", installId)
+        }.toString().toRequestBody(JSON_MEDIA)
+        return post(VERIFY_PATH, body)
+    }
+
+    private suspend fun post(path: String, body: okhttp3.RequestBody): CardKeyOutcome {
         val request = Request.Builder()
-            .url("${baseUrl.trimEnd('/')}$ACTIVATE_PATH")
+            .url("${baseUrl.trimEnd('/')}$path")
             .header("Accept", "application/json")
             .post(body)
             .build()
@@ -81,7 +98,8 @@ class CardKeyHttpsClient(
 
     companion object {
         const val DEFAULT_BASE_URL = "https://47.108.21.100:8443"
-        const val ACTIVATE_PATH = "/api/v1/activate"
+        const val ACTIVATE_PATH = "/api/v1/rea/activate"
+        const val VERIFY_PATH = "/api/v1/rea/verify"
         private val JSON_MEDIA = "application/json; charset=utf-8".toMediaType()
 
         fun parseCertificate(pem: String): X509Certificate =

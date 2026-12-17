@@ -114,6 +114,8 @@ class AppContainer(context: Context) {
             store = cardKeyStore,
             client = cardKeyClient,
             testCardKeys = TestCardKeys.policy,
+            // 激活时上报系统机型；拿不到就是 null，不上报。
+            deviceName = { android.os.Build.MODEL },
         )
     }
 
