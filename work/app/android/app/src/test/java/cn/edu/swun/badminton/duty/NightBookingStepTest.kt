@@ -18,6 +18,7 @@ import cn.edu.swun.badminton.engine.VenueFields
 import cn.edu.swun.badminton.engine.VenueSession
 import java.time.LocalDate
 import java.time.ZoneOffset
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
@@ -104,6 +105,34 @@ class NightBookingStepTest {
         override suspend fun save(order: BookedOrder) = Unit
     }
 
+    /** 下单可以卡住不回包的接口：用来验证在途下单不挡查场。 */
+    private class GatedApi(
+        private val sessions: List<VenueSession>,
+        private val reserveGate: CompletableDeferred<Unit>,
+    ) : VenueApi {
+        val sessionsAt = mutableListOf<Long>()
+        val reservesAt = mutableListOf<Long>()
+        var clock: FakeClock? = null
+
+        override suspend fun rule(accessToken: String): ApiResult<BookingRule> =
+            ApiResult.Success(BookingRule(3))
+
+        override suspend fun sessions(
+            accessToken: String,
+            fieldId: String,
+            date: String,
+        ): ApiResult<List<VenueSession>> {
+            sessionsAt += clock?.now ?: -1L
+            return ApiResult.Success(sessions.map { it.copy(openDate = date) })
+        }
+
+        override suspend fun reserve(accessToken: String, request: ReserveRequest): ReserveOutcome {
+            reservesAt += clock?.now ?: -1L
+            reserveGate.await()
+            return ReserveOutcome.Booked("o-${request.sessionIds.joinToString("-")}")
+        }
+    }
+
     private class Harness(offsetMillis: Long, nowMillis: Long) {
         val clock = FakeClock(nowMillis)
         val api = FakeApi()
@@ -155,6 +184,7 @@ class NightBookingStepTest {
         val harness = Harness(offsetMillis = 3_000L, nowMillis = at(17, 59, 47))
 
         harness.step.step()
+        harness.step.drain()
 
         assertEquals(1, harness.api.reserveRequests.size)
     }
@@ -164,8 +194,77 @@ class NightBookingStepTest {
         val harness = Harness(offsetMillis = 0L, nowMillis = at(17, 59, 47))
 
         harness.step.step()
+        harness.step.drain()
 
         assertEquals(0, harness.api.reserveRequests.size)
+    }
+
+    @Test
+    fun `queries keep happening while an earlier round is still in flight`() = runTest {
+        val clock = FakeClock(at(18, 0))
+        val gate = CompletableDeferred<Unit>()
+        val api = GatedApi(listOf(courtSession("c1-18", 18)), gate)
+        api.clock = clock
+        val accounts = listOf(
+            EngineAccount("a1", "t1", "账号0001"),
+            EngineAccount("a2", "t2", "账号0002"),
+            EngineAccount("a3", "t3", "账号0003"),
+        )
+        val step = NightBookingStep(
+            clock = clock,
+            scheduler = SessionsQueryScheduler(
+                clock = clock,
+                api = api,
+                accounts = AccountSource { accounts },
+            ),
+            roundBooker = ParallelRoundBooker(clock = clock, api = api, orders = FakeOrders()),
+            offsetMillis = { 0L },
+        )
+
+        // 第一拍：查到 1 场可约，a1 的下单发出后卡在网关上不回来。
+        step.step()
+        assertEquals(1, api.sessionsAt.size)
+        assertEquals(1, api.reservesAt.size)
+
+        // 第二拍（约 1.87 秒后，轮到 a2）：上一轮还挂在网关上，查场照样发生。
+        clock.now += 1_867L
+        step.step()
+        assertEquals(2, api.sessionsAt.size)
+        assertEquals(1, api.reservesAt.size)
+
+        gate.complete(Unit)
+        step.drain()
+    }
+
+    @Test
+    fun `accounts on different courts submit in the same round at the same moment`() = runTest {
+        val clock = FakeClock(at(18, 0))
+        val api = GatedApi(
+            sessions = listOf(courtSession("c1-18", 18), courtSession("c2-18", 18, court = 2)),
+            reserveGate = CompletableDeferred(Unit),
+        )
+        api.clock = clock
+        val accounts = listOf(
+            EngineAccount("a1", "t1", "账号0001"),
+            EngineAccount("a2", "t2", "账号0002"),
+        )
+        val step = NightBookingStep(
+            clock = clock,
+            scheduler = SessionsQueryScheduler(
+                clock = clock,
+                api = api,
+                accounts = AccountSource { accounts },
+            ),
+            roundBooker = ParallelRoundBooker(clock = clock, api = api, orders = FakeOrders()),
+            offsetMillis = { 0L },
+        )
+
+        step.step()
+
+        // 两个账号分到不同场地，在同一毫秒出手；没有 0.93 秒式的错开。
+        assertEquals(2, api.reservesAt.size)
+        assertEquals(1, api.reservesAt.toSet().size)
+        step.drain()
     }
 
     @Test
@@ -173,6 +272,7 @@ class NightBookingStepTest {
         val harness = CapHarness(nowMillis = at(18, 0), cap = BookingCap.Limited(2), booked = 2)
 
         harness.step.step()
+        harness.step.drain()
 
         assertEquals(0, harness.api.ruleCalls)
         assertEquals(0, harness.api.sessionQueries)
@@ -194,6 +294,7 @@ class NightBookingStepTest {
         )
 
         harness.step.step()
+        harness.step.drain()
 
         assertEquals(listOf(1), harness.api.reserveRequests.map { it.sessionIds.size })
         assertNull(harness.step.capBookedSessions())
@@ -214,6 +315,7 @@ class NightBookingStepTest {
         )
 
         harness.step.step()
+        harness.step.drain()
 
         assertEquals(listOf(2), harness.api.reserveRequests.map { it.sessionIds.size })
         assertNull(harness.step.capBookedSessions())
@@ -234,6 +336,7 @@ class NightBookingStepTest {
         )
 
         harness.step.step()
+        harness.step.drain()
 
         assertEquals(2, harness.api.reserveRequests.size)
     }
@@ -252,6 +355,7 @@ class NightBookingStepTest {
         )
 
         harness.step.step()
+        harness.step.drain()
 
         assertEquals(1, harness.api.reserveRequests.size)
         assertEquals(listOf("t2"), harness.api.reserveTokens)
@@ -272,6 +376,7 @@ class NightBookingStepTest {
 
         repeat(3) {
             harness.step.step()
+            harness.step.drain()
             harness.clock.now += 5_600
         }
 
@@ -298,6 +403,7 @@ class NightBookingStepTest {
         // 跑 4 轮：a1 前 3 轮各抢 1 场后满 3 场，第 4 轮不再给 a1 派单，但 a1 仍继续查场。
         repeat(4) {
             harness.step.step()
+            harness.step.drain()
             harness.clock.now += 5_600L
         }
 
@@ -308,6 +414,7 @@ class NightBookingStepTest {
         val queriesBefore = harness.api.queryTokens.count { it == "t1" }
         repeat(4) {
             harness.step.step()
+            harness.step.drain()
             harness.clock.now += 2_800L
         }
         assertTrue("满 3 场后仍应继续查场", harness.api.queryTokens.count { it == "t1" } > queriesBefore)
@@ -328,6 +435,7 @@ class NightBookingStepTest {
         )
 
         harness.step.step()
+        harness.step.drain()
 
         assertEquals(2, harness.api.reserveRequests.size)
     }
@@ -342,6 +450,7 @@ class NightBookingStepTest {
         )
 
         harness.step.step()
+        harness.step.drain()
 
         assertEquals(1, harness.api.reserveRequests.size)
         assertNull(harness.step.capBookedSessions())
@@ -357,6 +466,7 @@ class NightBookingStepTest {
         )
 
         harness.step.step()
+        harness.step.drain()
         assertEquals(1, harness.api.reserveRequests.size)
         assertNull(harness.step.capBookedSessions())
 
@@ -366,6 +476,7 @@ class NightBookingStepTest {
         val queriesBefore = harness.api.sessionQueries
 
         harness.step.step()
+        harness.step.drain()
 
         assertEquals(queriesBefore, harness.api.sessionQueries)
         assertEquals(1, harness.api.reserveRequests.size)

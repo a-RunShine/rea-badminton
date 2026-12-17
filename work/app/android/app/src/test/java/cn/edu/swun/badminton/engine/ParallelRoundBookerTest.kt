@@ -2,6 +2,8 @@ package cn.edu.swun.badminton.engine
 
 import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.async
+import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.withTimeout
 import org.junit.Assert.assertEquals
@@ -437,7 +439,7 @@ class ParallelRoundBookerTest {
     }
 
     @Test
-    fun `accounts in one round are staggered by one gap share instead of firing together`() = runTest {
+    fun `accounts assigned to different courts fire at the same moment`() = runTest {
         val clock = FakeClock()
         val api = bookEverything(clock)
         api.nowProvider = { testScheduler.currentTime }
@@ -445,21 +447,9 @@ class ParallelRoundBookerTest {
 
         booker(clock, api, FakeOrderStore()).runRound(accounts(5), date, 3, sessions)
 
-        // 5 个账号、5.6 秒间隔：每隔 1.12 秒发一个，任何时刻都有人可以下单。
-        assertEquals(listOf(0L, 1_120L, 2_240L, 3_360L, 4_480L), api.requests.map { it.at })
-    }
-
-    @Test
-    fun `stagger divides by the account count, not by the assigned count`() = runTest {
-        val clock = FakeClock()
-        val api = bookEverything(clock)
-        api.nowProvider = { testScheduler.currentTime }
-        val sessions = listOf(session(court = 1, hour = 18), session(court = 2, hour = 18))
-
-        booker(clock, api, FakeOrderStore()).runRound(accounts(5), date, 3, sessions)
-
-        // 5 个账号只分到 2 单，间隔仍是 5.6/5 = 1.12 秒。
-        assertEquals(listOf(0L, 1_120L), api.requests.map { it.at })
+        // 不同场地、不同账号的一轮同时出手，不按账号错开发射（ADR-0003 / issue #17）。
+        assertEquals(5, api.requests.size)
+        assertEquals(setOf(0L), api.requests.map { it.at }.toSet())
     }
 
     @Test
@@ -472,6 +462,35 @@ class ParallelRoundBookerTest {
             .runRound(accounts(1), date, 3, listOf(session(court = 1, hour = 18)))
 
         assertEquals(listOf(0L), api.requests.map { it.at })
+    }
+
+    @Test
+    fun `a round stuck in flight does not block the next round from assigning an idle account`() = runTest {
+        val clock = FakeClock()
+        val gate = CompletableDeferred<Unit>()
+        val api = FakeReserveApi { token, request ->
+            if (token == "t1") gate.await()
+            ReserveOutcome.Booked("o-" + request.sessionIds.joinToString("-"))
+        }
+        val orders = FakeOrderStore()
+        val sessions = (1..2).map { session(court = it, hour = 18) }
+        val subject = booker(clock, api, orders)
+
+        // 第一轮 a1、a2 同时发出；a1 卡住不回来，a2 很快成交。
+        val first = subject.startRound(accounts(2), date, 3, sessions)!!
+        val firstAwait = async { first.await() }
+        runCurrent()
+
+        // 第二轮不等第一轮的 a1：a1 还在途被跳过，a2 冷却未到也跳过——但前两单占掉的场次
+        // 不会因为第一轮没回包而被再次分配出去。
+        val second = subject.startRound(accounts(2), date, 3, sessions)
+        assertTrue(second == null || second.assignments.none { it.block.any { s -> s.id in setOf("c1-18", "c2-18") } })
+
+        gate.complete(Unit)
+        val report = firstAwait.await()
+        assertEquals(2, report.submissions.size)
+        assertEquals(2, api.requests.size)
+        assertEquals(2, orders.saved.size)
     }
 
     @Test
