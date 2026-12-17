@@ -88,7 +88,8 @@ fun interface DutyNotifier {
 
 /**
  * 抢场循环的一步：查一拍，条件满足时再并行下一轮。
- * 实现必须保证 [step] 返回时，这一轮发出的请求都已经回包并落库。
+ * [step] 只负责推进查场节拍并把一轮下单分配出去；提交可以在后台在途，
+ * 不能因为一轮下单还没回包就拖住下一拍查场。收工时由 [drain] 等在途请求回包落库。
  */
 interface DutyBookingStep {
     suspend fun step()

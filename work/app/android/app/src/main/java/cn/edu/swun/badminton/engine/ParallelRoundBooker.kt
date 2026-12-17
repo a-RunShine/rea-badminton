@@ -1,11 +1,15 @@
 package cn.edu.swun.badminton.engine
 
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.supervisorScope
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
+import java.util.concurrent.atomic.AtomicInteger
 
 /** 一轮里某个账号提交的那一单。 */
 data class RoundSubmission(
@@ -45,12 +49,14 @@ data class RoundReport(val submissions: List<RoundSubmission>) {
  *
  * - 按账号名单顺序给每个空闲账号分一组互不重叠的连场：分配在同一把锁里完成，
  *   后分配的账号看得见前面已分走的场次，所以两个人不会抢同一场。
- * - 分完后按 5.6 秒 ÷ 账号数 错开发射（`supervisorScope` 隔离，单个账号抛异常
- *   不影响别人），避免同时开火后一起进入冷却、中途放出来的场次没人能接。
+ * - 分完后所有账号同一时刻发起（`supervisorScope` 隔离，单个账号抛异常不影响别人）：
+ *   错开只会让靠后的账号出手更晚，严格劣于同时打（issue #17、ADR-0003）。
  * - 一轮最多等于传进来的账号数；同一个账号一轮只拿一单。
  * - 每个账号的 5.6 秒冷却从请求发出时刻算起；没到冷却的账号这一轮跳过，不等待。
  * - 失败分类沿用 #9：已约满标场次、限流跳过本轮、停用整晚退出、登录失效退出轮换、
  *   5xx 稍后重试。
+ * - 上一轮还有账号在途时，下一轮的分配仍可进行：在途账号、在途场次和它们占用的
+ *   额度都先记着，同一账号同一时刻最多一单，不同账号可以先后发起。
  *
  * 时钟、接口、订单存储全部注入，单测不连学校。
  */
@@ -77,6 +83,8 @@ class ParallelRoundBooker(
     private val tried = ExpiringSet<List<String>>(MARK_TTL_MILLIS, clock)
     private val lastReserveAt = mutableMapOf<String, Long>()
     private val inflight = mutableSetOf<String>()
+    private val inflightSessionIds = mutableSetOf<String>()
+    private var pendingSessionCount = 0
 
     /** 空轮日志的节流点：有候选却分不出去时才写，最多每 [EMPTY_ROUND_LOG_GAP_MILLIS] 一行。 */
     private var lastEmptyRoundLogAt: Long? = null
@@ -116,12 +124,53 @@ class ParallelRoundBooker(
         totalBudget: Int = Int.MAX_VALUE,
         preference: BookingPreference = BookingPreference.Default,
         accountDailyLimit: Int = maxSessions,
-    ): RoundReport = roundMutex.withLock {
+    ): RoundReport {
+        val started = startRound(
+            accounts = accounts,
+            date = date,
+            maxSessions = maxSessions,
+            sessions = sessions,
+            totalBudget = totalBudget,
+            preference = preference,
+            accountDailyLimit = accountDailyLimit,
+        ) ?: return RoundReport(emptyList())
+        return started.await()
+    }
+
+    /**
+     * 只做分配和登记，不等提交回包：调用方在 [StartedRound.await] 里等这一轮结算。
+     * 分配给谁、哪些账号/场次/额度在途都在返回前落定，所以下一拍可以立刻再分配，
+     * 不会把同一个账号或同一场次分给两单。
+     *
+     * 没有可分配的账号或场次时返回 null（与 [runRound] 的空报告一致）。
+     */
+    suspend fun startRound(
+        accounts: List<EngineAccount>,
+        date: String,
+        maxSessions: Int,
+        sessions: List<VenueSession>,
+        totalBudget: Int = Int.MAX_VALUE,
+        preference: BookingPreference = BookingPreference.Default,
+        accountDailyLimit: Int = maxSessions,
+    ): StartedRound? = roundMutex.withLock {
         loadDay(date)
 
         val now = clock.nowMillis()
         val assignments = stateMutex.withLock {
-            assign(accounts, date, maxSessions, sessions, now, totalBudget, preference, accountDailyLimit)
+            // 上一轮还没回来的单已经占掉的场次和额度也算进来，避免并发两轮超发。
+            val remainingBudget = totalBudget - pendingSessionCount
+            val picked = assign(
+                accounts = accounts,
+                date = date,
+                maxSessions = maxSessions,
+                sessions = sessions,
+                now = now,
+                totalBudget = remainingBudget,
+                preference = preference,
+                accountDailyLimit = accountDailyLimit,
+            )
+            picked.forEach { reserve(it) }
+            picked
         }
         if (assignments.isEmpty()) {
             // 有候选却一个都没分出去，说明账号都在冷却或在途——正是 #17 说的盲区。
@@ -131,21 +180,35 @@ class ParallelRoundBooker(
                 lastEmptyRoundLogAt = now
                 safeLog(RunLogFormat.round(now, accounts.size, 0, sessions.size))
             }
-            return@withLock RoundReport(emptyList())
+            return@withLock null
         }
         lastEmptyRoundLogAt = null
         safeLog(RunLogFormat.round(now, accounts.size, assignments.size, sessions.size))
+        StartedRound(this, date, maxSessions, assignments)
+    }
 
-        // 分配按名单顺序完成，提交错开发出：五个账号同时开火后会一起进入 5.6 秒
-        // 冷却，中途放出来的场次没人能接（#17）。按 5.6 秒 ÷ 账号数 拉开，任何
-        // 时刻都有人可以下单。每个账号的锁仍保证它自己不会两单并发。
-        val staggerMillis = if (accounts.size > 1) gapMillis / accounts.size else 0L
-        val submissions = supervisorScope {
-            assignments.mapIndexed { index, assignment ->
-                async { submitOne(assignment, date, maxSessions, staggerMillis * index) }
-            }.map { it.await() }
+    internal suspend fun execute(round: StartedRound): RoundReport {
+        val startedCount = AtomicInteger(0)
+        try {
+            return supervisorScope {
+                round.assignments.map { assignment ->
+                    // UNDISPATCHED：分到不同场地的账号立刻依次发出去，各自在第一次挂起
+                    // （网络请求）处让出，请求同时在途；没有错开等待。
+                    async(start = CoroutineStart.UNDISPATCHED) {
+                        startedCount.incrementAndGet()
+                        submitOne(assignment, round.date, round.maxSessions)
+                    }
+                }.map { it.await() }.let(::RoundReport)
+            }
+        } finally {
+            // 还没轮到启动就被取消的分配（极少见）：把在途登记还回去，别让 awaitIdle 卡死。
+            val started = startedCount.get()
+            if (started < round.assignments.size) {
+                withContext(NonCancellable) {
+                    stateMutex.withLock { round.assignments.drop(started).forEach { release(it) } }
+                }
+            }
         }
-        RoundReport(submissions)
     }
 
     private fun assign(
@@ -181,7 +244,7 @@ class ParallelRoundBooker(
                 date = date,
                 maxSessions = minOf(maxSessions, budget, accountRemaining),
                 preference = preference,
-                excludedSessionIds = booked + failed.live(now) + reservedNow,
+                excludedSessionIds = booked + failed.live(now) + reservedNow + inflightSessionIds,
                 triedBlockKeys = tried.live(now),
                 bookedAnchors = bookedAnchors,
                 pendingAnchors = pendingAnchors,
@@ -196,20 +259,15 @@ class ParallelRoundBooker(
     }
 
     /**
-     * 提交一单。[delayMillis] 是错开发射的等待：在途标记在等待前就打上，
-     * 18:05 的 [awaitIdle] 才不会把「还在排队等发射」的账号当成已经结束。
+     * 提交一单。在途标记已在 [reserve] 里随分配打上，这里只负责发请求和收尾时还回去。
      */
     private suspend fun submitOne(
         assignment: Assignment,
         date: String,
         maxSessions: Int,
-        delayMillis: Long,
     ): RoundSubmission {
-        stateMutex.withLock { inflight += assignment.account.id }
         try {
-            if (delayMillis > 0) delay(delayMillis)
             return accountLocks.withAccount(assignment.account.id) {
-                // 冷却从真正发请求的时刻算起，不是从排队开始算。
                 stateMutex.withLock { lastReserveAt[assignment.account.id] = clock.nowMillis() }
                 val startedAt = clock.nowMillis()
                 try {
@@ -247,8 +305,20 @@ class ParallelRoundBooker(
                 }
             }
         } finally {
-            stateMutex.withLock { inflight -= assignment.account.id }
+            stateMutex.withLock { release(assignment) }
         }
+    }
+
+    private fun reserve(assignment: Assignment) {
+        inflight += assignment.account.id
+        inflightSessionIds += assignment.block.map { it.id }
+        pendingSessionCount += assignment.block.size
+    }
+
+    private fun release(assignment: Assignment) {
+        inflight -= assignment.account.id
+        inflightSessionIds -= assignment.block.map { it.id }.toSet()
+        pendingSessionCount -= assignment.block.size
     }
 
     private suspend fun loadDay(date: String) {
@@ -318,10 +388,20 @@ class ParallelRoundBooker(
         runCatching { runLog.write(line) }
     }
 
-    private data class Assignment(
+    internal data class Assignment(
         val account: EngineAccount,
         val block: List<VenueSession>,
     )
+
+    /** 已经分好、在途登记已打上的一轮；[await] 等它的提交全部回包。 */
+    class StartedRound internal constructor(
+        private val booker: ParallelRoundBooker,
+        internal val date: String,
+        internal val maxSessions: Int,
+        internal val assignments: List<Assignment>,
+    ) {
+        suspend fun await(): RoundReport = booker.execute(this)
+    }
 
     private companion object {
         const val MAX_ACCOUNTS_PER_ROUND = 20
