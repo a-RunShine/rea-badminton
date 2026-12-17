@@ -30,8 +30,3 @@ work/booking-edge/
 # 本地界面草稿，不进仓库
 .oil-ui/
 work/app/prototype/
-
-# 卡密服务的数据库和运行日志，不进仓库
-work/cardkey/*.db
-work/cardkey/*.db-*
-work/cardkey/*.log
