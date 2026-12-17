@@ -22,10 +22,12 @@ class TrialTestCardKeyTest {
 
     private class NeverCalledClient : CardKeyClient {
         var calls = 0
-        override suspend fun activate(cardKey: String, installId: String): CardKeyOutcome {
+        override suspend fun activate(cardKey: String, installId: String, deviceName: String?): CardKeyOutcome {
             calls++
             return CardKeyOutcome.Invalid
         }
+
+        override suspend fun verify(installId: String): CardKeyOutcome = CardKeyOutcome.Revoked
     }
 
     @After

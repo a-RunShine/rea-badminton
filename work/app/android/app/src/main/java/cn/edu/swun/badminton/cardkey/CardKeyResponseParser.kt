@@ -7,7 +7,7 @@ import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.contentOrNull
 
 /**
- * 解析 `POST /api/v1/activate` 的响应。
+ * 解析 `POST /api/v1/rea/activate` 与 `POST /api/v1/rea/verify` 的响应。
  *
  * 只有 HTTP 200 且 JSON 里明确写了 `valid` 才算一次确定的校验结论；
  * 其余（非 200、非 JSON、字段缺失/类型不对）一律当作「暂时无法验证」，
@@ -27,6 +27,8 @@ object CardKeyResponseParser {
         return when ((root["reason"] as? JsonPrimitive)?.contentOrNull) {
             "invalid" -> CardKeyOutcome.Invalid
             "disabled" -> CardKeyOutcome.Disabled
+            "bound" -> CardKeyOutcome.Bound
+            "revoked" -> CardKeyOutcome.Revoked
             // 未知 reason 或缺少 reason：按无法验证处理，避免新原因被误判成无效。
             else -> CardKeyOutcome.Unreachable
         }

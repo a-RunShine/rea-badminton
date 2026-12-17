@@ -47,8 +47,8 @@ android {
         applicationId = "cn.edu.swun.badminton"
         minSdk = 26
         targetSdk = 36
-        versionCode = 6
-        versionName = "0.2.3"
+        versionCode = 7
+        versionName = "0.2.4"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }

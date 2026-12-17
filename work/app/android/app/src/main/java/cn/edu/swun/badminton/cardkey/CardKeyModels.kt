@@ -42,6 +42,25 @@ sealed interface CardKeyOutcome {
     /** 卡密已停用。 */
     data object Disabled : CardKeyOutcome
 
+    /** 卡密已在另一台手机上激活（激活接口的 `bound`）。 */
+    data object Bound : CardKeyOutcome
+
+    /** 本机绑定已失效（复查接口的 `revoked`）。 */
+    data object Revoked : CardKeyOutcome
+
     /** 网络出错、服务非 200 或响应不合法：暂时无法验证，不算卡密错误。 */
     data object Unreachable : CardKeyOutcome
+}
+
+/** 机型名称清洗：去掉换行等控制字符，去掉首尾空白，截断到 100 字符；空串当作拿不到。 */
+object CardKeyDeviceName {
+    private const val MAX_LENGTH = 100
+
+    fun sanitize(raw: String?): String? {
+        val cleaned = raw.orEmpty()
+            .filterNot { it < ' ' || it == '\u007f' }
+            .trim()
+            .take(MAX_LENGTH)
+        return cleaned.ifBlank { null }
+    }
 }

@@ -4,9 +4,11 @@ import androidx.datastore.preferences.core.PreferenceDataStoreFactory
 import java.io.File
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.cancel
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.runTest
 import org.junit.After
 import org.junit.Assert.assertEquals
@@ -26,9 +28,14 @@ class DutyStoreTest {
     private val dutyFile: File by lazy { File(temp.root, "duty.preferences_pb") }
     private var scope: CoroutineScope? = null
 
-    /** 每次调用都模拟一次「重启 App」：新作用域、新 DataStore，读同一个文件。 */
-    private fun openStore(): DataStoreDutyStore {
-        scope?.cancel()
+    /**
+     * 每次调用都模拟一次「重启 App」：新作用域、新 DataStore，读同一个文件。
+     * 旧作用域必须取消并等它真正结束（旧 DataStore 随作用域退出后才放开这个文件），
+     * 否则新实例会和还没退干净的旧实例撞上同一个文件，偶发
+     * IllegalStateException(FileStorage.kt:52)。
+     */
+    private suspend fun openStore(): DataStoreDutyStore {
+        scope?.coroutineContext?.get(Job)?.cancelAndJoin()
         val newScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
         scope = newScope
         return DataStoreDutyStore(
@@ -38,7 +45,7 @@ class DutyStoreTest {
 
     @After
     fun tearDown() {
-        scope?.cancel()
+        runBlocking { scope?.coroutineContext?.get(Job)?.cancelAndJoin() }
     }
 
     @Test

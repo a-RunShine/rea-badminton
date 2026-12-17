@@ -19,10 +19,12 @@ class ProdNoTestCardKeyTest {
 
     private class FakeClient : CardKeyClient {
         val calls = mutableListOf<String>()
-        override suspend fun activate(cardKey: String, installId: String): CardKeyOutcome {
+        override suspend fun activate(cardKey: String, installId: String, deviceName: String?): CardKeyOutcome {
             calls += cardKey
             return CardKeyOutcome.Invalid
         }
+
+        override suspend fun verify(installId: String): CardKeyOutcome = CardKeyOutcome.Revoked
     }
 
     @Test

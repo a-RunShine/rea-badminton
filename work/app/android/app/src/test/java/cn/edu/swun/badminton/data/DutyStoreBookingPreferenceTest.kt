@@ -9,9 +9,11 @@ import cn.edu.swun.badminton.engine.SlotPreference
 import java.io.File
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.cancel
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.runTest
 import org.junit.After
 import org.junit.Assert.assertEquals
@@ -33,8 +35,9 @@ class DutyStoreBookingPreferenceTest {
     private val dutyFile: File by lazy { File(temp.root, "duty-preference.preferences_pb") }
     private var scope: CoroutineScope? = null
 
-    private fun openStore(): DataStoreDutyStore {
-        scope?.cancel()
+    /** 旧作用域要取消并等它真正结束，旧 DataStore 退出后才放开同一个文件。 */
+    private suspend fun openStore(): DataStoreDutyStore {
+        scope?.coroutineContext?.get(Job)?.cancelAndJoin()
         val newScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
         scope = newScope
         return DataStoreDutyStore(
@@ -44,7 +47,7 @@ class DutyStoreBookingPreferenceTest {
 
     @After
     fun tearDown() {
-        scope?.cancel()
+        runBlocking { scope?.coroutineContext?.get(Job)?.cancelAndJoin() }
     }
 
     @Test
@@ -114,7 +117,7 @@ class DutyStoreBookingPreferenceTest {
                 prefs[stringPreferencesKey("booking_pref_weekday")] = "18:PREFERRED,19:NORMAL,20:EXCLUDED"
             }
         } finally {
-            rawScope.cancel()
+            rawScope.coroutineContext[Job]?.cancelAndJoin()
         }
 
         val loaded = openStore().observeBookingPreference().first()
@@ -143,7 +146,7 @@ class DutyStoreBookingPreferenceTest {
                 prefs[stringPreferencesKey("booking_pref_weekday")] = "garbage,,,"
             }
         } finally {
-            rawScope.cancel()
+            rawScope.coroutineContext[Job]?.cancelAndJoin()
         }
 
         assertEquals(BookingPreference.Default, openStore().observeBookingPreference().first())

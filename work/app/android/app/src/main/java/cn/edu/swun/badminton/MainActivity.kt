@@ -58,7 +58,10 @@ import cn.edu.swun.badminton.ui.AccountsScreen
 import cn.edu.swun.badminton.ui.AccountsViewModel
 import cn.edu.swun.badminton.ui.AddAccountScreen
 import cn.edu.swun.badminton.ui.AppBottomBar
+import cn.edu.swun.badminton.cardkey.CardKeyActivation
+import cn.edu.swun.badminton.ui.cardkey.CardKeyRetryScreen
 import cn.edu.swun.badminton.ui.cardkey.CardKeyScreen
+import cn.edu.swun.badminton.ui.cardkey.CardKeyVerifyingScreen
 import cn.edu.swun.badminton.ui.BatchLoginScreen
 import cn.edu.swun.badminton.ui.BatchPasteScreen
 import cn.edu.swun.badminton.ui.LoginScreen
@@ -86,6 +89,14 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 
+/** 启动门：正在联网复查、复查失败可重试、需要输入卡密、或已通过进入主界面。 */
+private sealed interface ActivationGate {
+    data object Verifying : ActivationGate
+    data class Retry(val message: String) : ActivationGate
+    data class NeedsCardKey(val message: String?) : ActivationGate
+    data object Verified : ActivationGate
+}
+
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         enableEdgeToEdge(
@@ -99,13 +110,48 @@ class MainActivity : ComponentActivity() {
             BadmintonTheme {
                 // 激活记录在进入主界面之前同步读一次：没激活就只显示卡密页，
                 // 不创建主界面的 ViewModel，也不显示底部页签或主页面内容。
-                var activated by remember { mutableStateOf(container.cardKeyActivation.isActivated()) }
-                if (!activated) {
-                    CardKeyScreen(
-                        activation = container.cardKeyActivation,
-                        onActivated = { activated = true },
+                // 已激活时每次打开先联网复查一次：有效进主界面；失效/停用清本地记录回卡密页；
+                // 断网/响应异常保留本地记录，显示重试，恢复网络后能进。
+                val activation = container.cardKeyActivation
+                var gate by remember {
+                    mutableStateOf<ActivationGate>(
+                        if (activation.isActivated()) ActivationGate.Verifying
+                        else ActivationGate.NeedsCardKey(null),
                     )
-                    return@BadmintonTheme
+                }
+                LaunchedEffect(gate) {
+                    if (gate is ActivationGate.Verifying) {
+                        gate = when (val result = activation.verifyOnOpen()) {
+                            is CardKeyActivation.VerifyResult.Valid,
+                            CardKeyActivation.VerifyResult.Skipped,
+                            -> if (activation.isActivated()) ActivationGate.Verified else ActivationGate.NeedsCardKey(null)
+                            is CardKeyActivation.VerifyResult.Revoked -> ActivationGate.NeedsCardKey(result.message)
+                            is CardKeyActivation.VerifyResult.Disabled -> ActivationGate.NeedsCardKey(result.message)
+                            is CardKeyActivation.VerifyResult.Unreachable -> ActivationGate.Retry(result.message)
+                        }
+                    }
+                }
+                when (val currentGate = gate) {
+                    ActivationGate.Verifying -> {
+                        CardKeyVerifyingScreen()
+                        return@BadmintonTheme
+                    }
+                    is ActivationGate.Retry -> {
+                        CardKeyRetryScreen(
+                            message = currentGate.message,
+                            onRetry = { gate = ActivationGate.Verifying },
+                        )
+                        return@BadmintonTheme
+                    }
+                    is ActivationGate.NeedsCardKey -> {
+                        CardKeyScreen(
+                            activation = activation,
+                            initialMessage = currentGate.message,
+                            onActivated = { gate = ActivationGate.Verified },
+                        )
+                        return@BadmintonTheme
+                    }
+                    ActivationGate.Verified -> Unit
                 }
                 val accountsViewModel: AccountsViewModel = viewModel(
                     factory = AccountsViewModel.factory(
