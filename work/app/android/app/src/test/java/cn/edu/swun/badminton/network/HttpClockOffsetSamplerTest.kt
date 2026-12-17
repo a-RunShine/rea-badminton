@@ -86,7 +86,7 @@ class HttpClockOffsetSamplerTest {
     }
 
     @Test
-    fun `the sampling budget stops further requests and leaves the clock uncalibrated`() = runTest {
+    fun `the sampling budget stops further requests but keeps the samples already taken`() = runTest {
         repeat(3) {
             server.enqueue(
                 MockResponse()
@@ -94,17 +94,47 @@ class HttpClockOffsetSamplerTest {
                     .addHeader("Date", "Wed, 09 Dec 2026 10:00:00 GMT"),
             )
         }
+        val serverMillis = Instant.parse("2026-12-09T10:00:00Z").toEpochMilli()
+        val localMillis = serverMillis - 3_000L
         var now = 0L
         val sampler = HttpClockOffsetSampler(
             client = OkHttpClient(),
             url = server.url("/").toString(),
+            wallClockMillis = { localMillis },
             monotonicMillis = { now.also { now += 1_000L } },
+            totalBudgetMillis = 3_000L,
         )
 
-        assertNull(sampler.sampleOffsetMillis())
-
-        // 3 秒预算在第三次尝试前用完，只发出两次 HEAD。
+        // 3 秒预算在第三次尝试前用完，但已拿到的两次样本仍能算出偏移。
+        assertEquals(3_000L, sampler.sampleOffsetMillis())
         assertEquals(2, server.requestCount)
+    }
+
+    @Test
+    fun `a slow round trip above the limit still calibrates from the fastest sample`() = runTest {
+        repeat(3) {
+            server.enqueue(
+                MockResponse()
+                    .setResponseCode(200)
+                    .addHeader("Date", "Wed, 09 Dec 2026 10:00:00 GMT")
+                    .setHeadersDelay(600, TimeUnit.MILLISECONDS),
+            )
+        }
+        val serverMillis = Instant.parse("2026-12-09T10:00:00Z").toEpochMilli()
+        val localMillis = serverMillis - 3_000L
+        val sampler = HttpClockOffsetSampler(
+            client = OkHttpClient(),
+            url = server.url("/").toString(),
+            wallClockMillis = { localMillis },
+        )
+
+        // 每次往返都超过 500ms 的丢弃线，仍退回最短往返的样本而不是 uncalibrated。
+        assertEquals(3_000L, sampler.sampleOffsetMillis())
+    }
+
+    @Test
+    fun `the default batch budget is far below the booking lead time`() {
+        assertTrue(HttpClockOffsetSampler.TOTAL_BUDGET_MILLIS <= 10_000L)
     }
 
     @Test
