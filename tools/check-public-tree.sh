@@ -2,7 +2,10 @@
 # 公开仓库防泄露检查：只基于 git 已跟踪文件（git ls-files / git grep），
 # 检查禁止入库的路径、必需文件和会被误提交的隐私/密钥内容。
 #
-# 用法：tools/check-public-tree.sh
+# 用法：tools/check-public-tree.sh [--commit-range <rev-range>]
+#   也可用环境变量 CHECK_COMMIT_RANGE=<rev-range> 指定要检查的提交范围。
+#   不指定时：存在 origin/main 且与 HEAD 不同则检查 origin/main..HEAD，
+#   否则只检查 HEAD（浅克隆里缺 origin/main 也不会失败）。
 # 退出码：0 通过；1 有违规（列出具体路径）；2 运行环境不对。
 
 set -eu
@@ -14,6 +17,19 @@ fi
 cd "$root"
 
 violations=0
+
+commit_range=""
+if [ "$#" -gt 0 ]; then
+    if [ "$#" -eq 2 ] && [ "$1" = "--commit-range" ]; then
+        commit_range=$2
+    else
+        echo "用法：tools/check-public-tree.sh [--commit-range <rev-range>]" >&2
+        exit 2
+    fi
+fi
+if [ -z "$commit_range" ] && [ -n "${CHECK_COMMIT_RANGE:-}" ]; then
+    commit_range=$CHECK_COMMIT_RANGE
+fi
 
 report() {
     echo "违规：$*" >&2
@@ -106,7 +122,9 @@ EOF
 #    - 公开证书 server-cert.pem 只有 BEGIN CERTIFICATE，不会命中私钥头
 #    - localhost-server.p12 是二进制测试证书，被 -I 跳过
 # ---------------------------------------------------------------------------
-content_pattern='/Users/[^<]|@qq\.com|2870868958|DongBo|刘航宇|sunshine|-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----|LTAI[0-9A-Za-z]{8,}|ghp_[A-Za-z0-9]{10,}|github_pat_[A-Za-z0-9_]{10,}'
+# 个人身份特征（署名/提交者/提交说明共用；内容扫描也复用这一份）。
+identity_pattern='@qq\.com|2870868958|DongBo|刘航宇|sunshine'
+content_pattern="/Users/[^<]|${identity_pattern}|-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----|LTAI[0-9A-Za-z]{8,}|ghp_[A-Za-z0-9]{10,}|github_pat_[A-Za-z0-9_]{10,}"
 set +e
 hits=$(git grep -I -n -i -E "$content_pattern" -- . ':!tools/check-public-tree.sh')
 status=$?
@@ -125,6 +143,57 @@ if [ "$status" -eq 0 ] && [ -n "$hits" ]; then
     done <<EOF
 $hit_files
 EOF
+fi
+
+# ---------------------------------------------------------------------------
+# 4. 提交署名、提交者和提交说明（含 Co-authored-by 等 trailer）
+#    复用上面的 identity_pattern；命中时只打印提交号和字段，不回显敏感原文。
+# ---------------------------------------------------------------------------
+check_commit_metadata() {
+    sha=$1
+    short=$(git rev-parse --short "$sha" 2>/dev/null || printf '%s' "$sha")
+    author=$(git log -1 --format='%an <%ae>' "$sha" 2>/dev/null) || {
+        report "无法读取提交元数据：$short"
+        return
+    }
+    committer=$(git log -1 --format='%cn <%ce>' "$sha")
+    message=$(git log -1 --format='%B' "$sha")
+    if printf '%s\n' "$author" | grep -q -i -E "$identity_pattern"; then
+        report "提交作者命中个人身份模式：$short"
+    fi
+    if printf '%s\n' "$committer" | grep -q -i -E "$identity_pattern"; then
+        report "提交者命中个人身份模式：$short"
+    fi
+    if printf '%s\n' "$message" | grep -q -i -E "$identity_pattern"; then
+        report "提交说明命中个人身份模式：$short"
+    fi
+}
+
+commits=""
+if [ -n "$commit_range" ]; then
+    if git rev-list "$commit_range" >/dev/null 2>&1; then
+        commits=$(git rev-list "$commit_range")
+    else
+        echo "check-public-tree: 提交范围不可用（${commit_range}，可能是浅克隆或基线不存在），改查 HEAD" >&2
+        commit_range=""
+    fi
+fi
+if [ -z "$commits" ] && [ -z "$commit_range" ]; then
+    if git rev-parse --verify --quiet origin/main >/dev/null 2>&1 \
+        && [ "$(git rev-parse origin/main)" != "$(git rev-parse HEAD)" ] \
+        && git rev-list origin/main..HEAD >/dev/null 2>&1; then
+        commits=$(git rev-list origin/main..HEAD)
+    fi
+fi
+if [ -z "$commits" ] && [ -z "$commit_range" ]; then
+    commits=$(git rev-list -1 HEAD)
+fi
+if [ -n "$commits" ]; then
+    for sha in $commits; do
+        check_commit_metadata "$sha"
+    done
+    checked=$(printf '%s\n' "$commits" | wc -l | tr -d ' ')
+    echo "已检查 $checked 个提交的署名、提交者与提交说明。"
 fi
 
 if [ "$violations" -gt 0 ]; then
