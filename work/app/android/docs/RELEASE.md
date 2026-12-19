@@ -204,6 +204,8 @@ keystore 或口令只要丢一个，就等于签名丢了：
 | `~/orca/rea-run/release-0.2.2-prod.apk` | 5 | v2/v3 通过 | 对外发布，无日志页（含单场逐个抢开关、单账号满 3 场只查不下） |
 | `~/orca/rea-run/release-0.2.3-trial.apk` | 6 | v2/v3 通过 | 值守自用，有日志页（含首次打开卡密激活） |
 | `~/orca/rea-run/release-0.2.3-prod.apk` | 6 | v2/v3 通过 | 对外发布，无日志页（含首次打开卡密激活） |
+| `~/orca/rea-run/release-0.2.5-trial.apk` | 8 | v2/v3 通过 | 值守自用，有日志页（含时钟校准与抢场时序修复） |
+| `~/orca/rea-run/release-0.2.5-prod.apk` | 8 | v2/v3 通过 | 对外发布，无日志页（含时钟校准与抢场时序修复） |
 
 证书指纹（SHA-256）：
 
