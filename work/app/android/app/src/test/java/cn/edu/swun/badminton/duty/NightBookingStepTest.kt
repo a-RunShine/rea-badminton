@@ -180,8 +180,9 @@ class NightBookingStepTest {
     }
 
     @Test
-    fun `a server clock ahead of local opens the booking window early`() = runTest {
-        val harness = Harness(offsetMillis = 3_000L, nowMillis = at(17, 59, 47))
+    fun `a server clock ahead of local reaches the release gate early`() = runTest {
+        // 本机 17:59:58.6 + 3 秒 = 服务端 18:00:01.6，正好过放场后 1.5 秒的首次查场点。
+        val harness = Harness(offsetMillis = 3_000L, nowMillis = at(17, 59, 58) + 600L)
 
         harness.step.step()
         harness.step.drain()
@@ -200,8 +201,104 @@ class NightBookingStepTest {
     }
 
     @Test
+    fun `no session query goes out before server release plus the safety margin`() = runTest {
+        val harness = Harness(offsetMillis = 0L, nowMillis = at(17, 59, 50))
+
+        // 17:59:50 进入抢场循环、首次登录检查已走过，但 18:00 放场前查场只会拿到 400。
+        harness.step.step()
+        harness.clock.now = at(18, 0, 0)
+        harness.step.step()
+        harness.step.drain()
+
+        assertEquals(0, harness.api.sessionQueries)
+        assertEquals(0, harness.api.reserveRequests.size)
+        assertEquals(1, harness.api.ruleCalls)
+    }
+
+    @Test
+    fun `first query fires right at release plus the safety margin`() = runTest {
+        val harness = Harness(
+            offsetMillis = 0L,
+            nowMillis = at(18, 0, 1) + DutySchedule.QUERY_START_DELAY_MILLIS,
+        )
+
+        harness.step.step()
+        harness.step.drain()
+
+        assertEquals(1, harness.api.sessionQueries)
+        assertEquals(1, harness.api.reserveRequests.size)
+    }
+
+    @Test
+    fun `offset shift moves the release gate`() = runTest {
+        // 本机 17:59:58.4、服务端快 3.2 秒 = 18:00:01.6：刚好过闸，可以查场。
+        val ahead = Harness(offsetMillis = 3_200L, nowMillis = at(17, 59, 58) + 400L)
+        ahead.step.step()
+        ahead.step.drain()
+        assertEquals(1, ahead.api.sessionQueries)
+
+        // 同样的本机时刻、服务端慢 2 秒：服务端才 17:59:56.4，不能发查场。
+        val behind = Harness(offsetMillis = -2_000L, nowMillis = at(17, 59, 58) + 400L)
+        behind.step.step()
+        behind.step.drain()
+        assertEquals(0, behind.api.sessionQueries)
+    }
+
+    @Test
+    fun `slow query does not hold up the next beat or the first round`() = runTest {
+        // 第一拍查场卡在网关上不回；节拍照常推进，第二个账号的查询同一时刻发出去。
+        val clock = FakeClock(at(18, 0, 2))
+        val queryGate = CompletableDeferred<Unit>()
+        val api = object : VenueApi {
+            val sessionsAt = mutableListOf<Long>()
+
+            override suspend fun rule(accessToken: String): ApiResult<BookingRule> =
+                ApiResult.Success(BookingRule(3))
+
+            override suspend fun sessions(
+                accessToken: String,
+                fieldId: String,
+                date: String,
+            ): ApiResult<List<VenueSession>> {
+                sessionsAt += clock.now
+                if (sessionsAt.size == 1) queryGate.await()
+                return ApiResult.Success(emptyList())
+            }
+
+            override suspend fun reserve(accessToken: String, request: ReserveRequest): ReserveOutcome =
+                ReserveOutcome.Transient
+        }
+        val accounts = listOf(
+            EngineAccount("a1", "t1", "账号0001"),
+            EngineAccount("a2", "t2", "账号0002"),
+            EngineAccount("a3", "t3", "账号0003"),
+        )
+        val step = NightBookingStep(
+            clock = clock,
+            scheduler = SessionsQueryScheduler(
+                clock = clock,
+                api = api,
+                accounts = AccountSource { accounts },
+            ),
+            roundBooker = ParallelRoundBooker(clock = clock, api = api, orders = FakeOrders()),
+            offsetMillis = { 0L },
+        )
+
+        step.step()
+        assertEquals(1, api.sessionsAt.size)
+
+        // 上一拍还挂着没回包，约 1.87 秒后下一拍照样发出。
+        clock.now += 1_867L
+        step.step()
+        assertEquals(listOf(at(18, 0, 2), at(18, 0, 2) + 1_867L), api.sessionsAt)
+
+        queryGate.complete(Unit)
+        step.drain()
+    }
+
+    @Test
     fun `queries keep happening while an earlier round is still in flight`() = runTest {
-        val clock = FakeClock(at(18, 0))
+        val clock = FakeClock(at(18, 0, 2))
         val gate = CompletableDeferred<Unit>()
         val api = GatedApi(listOf(courtSession("c1-18", 18)), gate)
         api.clock = clock
@@ -238,7 +335,7 @@ class NightBookingStepTest {
 
     @Test
     fun `accounts on different courts submit in the same round at the same moment`() = runTest {
-        val clock = FakeClock(at(18, 0))
+        val clock = FakeClock(at(18, 0, 2))
         val api = GatedApi(
             sessions = listOf(courtSession("c1-18", 18), courtSession("c2-18", 18, court = 2)),
             reserveGate = CompletableDeferred(Unit),
@@ -269,7 +366,7 @@ class NightBookingStepTest {
 
     @Test
     fun `a night already at the cap queries nothing and submits nothing`() = runTest {
-        val harness = CapHarness(nowMillis = at(18, 0), cap = BookingCap.Limited(2), booked = 2)
+        val harness = CapHarness(nowMillis = at(18, 0, 2), cap = BookingCap.Limited(2), booked = 2)
 
         harness.step.step()
         harness.step.drain()
@@ -283,7 +380,7 @@ class NightBookingStepTest {
     @Test
     fun `one session remaining truncates a three hour block to one`() = runTest {
         val harness = CapHarness(
-            nowMillis = at(18, 0),
+            nowMillis = at(18, 0, 2),
             cap = BookingCap.Limited(3),
             booked = 2,
             sessions = listOf(
@@ -303,7 +400,7 @@ class NightBookingStepTest {
     @Test
     fun `two sessions remaining truncate a three hour block to two`() = runTest {
         val harness = CapHarness(
-            nowMillis = at(18, 0),
+            nowMillis = at(18, 0, 2),
             cap = BookingCap.Limited(3),
             booked = 1,
             sessions = listOf(
@@ -324,7 +421,7 @@ class NightBookingStepTest {
     @Test
     fun `one round never books more than the remaining budget across accounts`() = runTest {
         val harness = CapHarness(
-            nowMillis = at(18, 0),
+            nowMillis = at(18, 0, 2),
             cap = BookingCap.Limited(5),
             booked = 3,
             accounts = listOf(
@@ -344,7 +441,7 @@ class NightBookingStepTest {
     @Test
     fun `accounts turned off never submit`() = runTest {
         val harness = CapHarness(
-            nowMillis = at(18, 0),
+            nowMillis = at(18, 0, 2),
             cap = BookingCap.Unlimited,
             accounts = listOf(
                 EngineAccount("a1", "t1", "账号0001"),
@@ -364,7 +461,7 @@ class NightBookingStepTest {
     @Test
     fun `a turned off account keeps querying while never submitting`() = runTest {
         val harness = CapHarness(
-            nowMillis = at(18, 0),
+            nowMillis = at(18, 0, 2),
             cap = BookingCap.Unlimited,
             accounts = listOf(
                 EngineAccount("a1", "t1", "账号0001"),
@@ -389,7 +486,7 @@ class NightBookingStepTest {
     @Test
     fun `an account that reaches 3 sessions keeps querying while stopping orders`() = runTest {
         val harness = CapHarness(
-            nowMillis = at(18, 0),
+            nowMillis = at(18, 0, 2),
             cap = BookingCap.Unlimited,
             accounts = listOf(
                 EngineAccount("a1", "t1", "账号0001"),
@@ -424,7 +521,7 @@ class NightBookingStepTest {
     @Test
     fun `turning every account off treats them all as allowed`() = runTest {
         val harness = CapHarness(
-            nowMillis = at(18, 0),
+            nowMillis = at(18, 0, 2),
             cap = BookingCap.Unlimited,
             accounts = listOf(
                 EngineAccount("a1", "t1", "账号0001"),
@@ -443,7 +540,7 @@ class NightBookingStepTest {
     @Test
     fun `an unlimited cap keeps booking like before`() = runTest {
         val harness = CapHarness(
-            nowMillis = at(18, 0),
+            nowMillis = at(18, 0, 2),
             cap = BookingCap.Unlimited,
             booked = 100,
             sessions = listOf(courtSession("c1-18", 18)),
@@ -459,7 +556,7 @@ class NightBookingStepTest {
     @Test
     fun `lowering the cap mid-run stops the next beat`() = runTest {
         val harness = CapHarness(
-            nowMillis = at(18, 0),
+            nowMillis = at(18, 0, 2),
             cap = BookingCap.Limited(10),
             booked = 2,
             sessions = listOf(courtSession("c1-18", 18), courtSession("c2-18", 18, court = 2)),

@@ -7,6 +7,10 @@ import kotlin.math.max
  *
  * - 每拍按账号名单轮换，拍间隔 = 5.6 秒 ÷ 可用账号数；单账号时就是 5.6 秒。
  * - 同一账号、同一个接口两次请求至少隔 5.6 秒；没到间隔就跳过这一拍，不补发。
+ * - 一拍里轮流试下一个账号：排在前面的账号正好在下单/刷新/冷却，就顺延到后面空闲的
+ *   账号，不让整拍空过（12-18 日志里空闲账号白等了一个轮换周期）。
+ * - 冷却从回包完成时刻算起，不是从发出时刻算起：慢响应（放场时 10 秒）若按发出算，
+ *   响应刚回来账号就被当成「已冷却」立刻再发，结果被学校限流（12-18 第二轮 3 个账号）。
  * - 登录失效的账号移出轮换；网络/5xx 不影响账号，等下一拍重试。
  * - 只查 1~6 号片区。
  *
@@ -57,14 +61,16 @@ class SessionsQueryScheduler(
         val account = available.first()
         val now = clock.nowMillis()
         if (accountLocks.isBusy(account.id)) return LoginProbe.Throttled
-        if (!allow("${account.id}/rule", now)) return LoginProbe.Throttled
+        if (isCoolingDown("${account.id}/rule", now)) return LoginProbe.Throttled
 
         return accountLocks.withAccount(account.id) {
             val result = api.rule(account.accessToken)
+            val finishedAt = clock.nowMillis()
+            recordRequest("${account.id}/rule", finishedAt)
             if (result is ApiResult.Failure && result.kind == FailureKind.AUTH) {
                 markInvalid(account.id)
             }
-            safeLog(RunLogFormat.rule(clock.nowMillis(), account.name, result))
+            safeLog(RunLogFormat.rule(finishedAt, account.name, result))
             LoginProbe.Probed(account, result)
         }
     }
@@ -72,41 +78,67 @@ class SessionsQueryScheduler(
     /**
      * 走一拍：选账号、选片区、查场、写快照。
      *
-     * 这一拍轮到谁由共享节拍器决定；同一个账号正在下单或刷新 token 时跳过这一拍，
-     * 不补发，避免和下单抢同一个 5.6 秒额度。
+     * 这一拍从轮换位置开始逐个看账号：正在下单/刷新 token 或还在冷却的账号跳过，
+     * 选第一个能发的账号；所有账号都不行才整拍跳过（不补发）。日志里的
+     * `beat skip acc=` 写的是轮换位置上的第一个候选账号和它被跳过的原因。
      */
     suspend fun runBeat(): QueryBeat {
         val available = availableAccounts()
         if (available.isEmpty()) return QueryBeat.NoAccounts
 
-        val index = tickIndex++
-        val account = available[index % available.size]
-        val field = queryFields[index % queryFields.size]
-
-        if (accountLocks.isBusy(account.id)) {
-            safeLog(RunLogFormat.beatSkipped(clock.nowMillis(), account.name, "busy"))
-            return QueryBeat.Busy
-        }
-
         val now = clock.nowMillis()
-        if (!allow("${account.id}/sessions", now)) {
-            safeLog(RunLogFormat.beatSkipped(now, account.name, "throttled"))
-            return QueryBeat.Throttled
+        val start = synchronized(this) { tickIndex }
+        val field = queryFields[start % queryFields.size]
+
+        var firstCandidate: EngineAccount? = null
+        var firstReason: String? = null
+        var account: EngineAccount? = null
+        var chosenOffset = -1
+        for (offset in available.indices) {
+            val candidate = available[(start + offset) % available.size]
+            val reason = when {
+                accountLocks.isBusy(candidate.id) -> "busy"
+                isCoolingDown("${candidate.id}/sessions", now) -> "throttled"
+                else -> null
+            }
+            if (offset == 0) {
+                firstCandidate = candidate
+                firstReason = reason
+            }
+            if (reason == null) {
+                account = candidate
+                chosenOffset = offset
+                break
+            }
         }
+
+        if (account == null) {
+            safeLog(
+                RunLogFormat.beatSkipped(
+                    now,
+                    firstCandidate?.name.orEmpty(),
+                    firstReason ?: "throttled",
+                ),
+            )
+            return if (firstReason == "busy") QueryBeat.Busy else QueryBeat.Throttled
+        }
+        synchronized(this) { tickIndex = start + chosenOffset + 1 }
 
         return accountLocks.withAccount(account.id) {
-            val date = targetDate(now)
+            val date = targetDate(clock.nowMillis())
             // 序号在发请求时取，不是在收到响应后取：先发出的查询即使晚回来，
             // 也带着更小的序号，不会覆盖后发出、先回来的新快照。
             val sequenceAtRequest = synchronized(this) { ++sequence }
             val result = api.sessions(account.accessToken, field.id, date)
+            val finishedAt = clock.nowMillis()
+            recordRequest("${account.id}/sessions", finishedAt)
             if (result is ApiResult.Failure && result.kind == FailureKind.AUTH) {
                 markInvalid(account.id)
             }
             if (result is ApiResult.Success) {
-                store.publish(sequenceAtRequest, field, result.value, now)
+                store.publish(sequenceAtRequest, field, result.value, finishedAt)
             }
-            safeLog(RunLogFormat.query(clock.nowMillis(), account.name, field.name, result))
+            safeLog(RunLogFormat.query(finishedAt, account.name, field.name, result))
             QueryBeat.Queried(account, field, date, result)
         }
     }
@@ -116,11 +148,15 @@ class SessionsQueryScheduler(
         runCatching { runLog.write(line) }
     }
 
-    private fun allow(key: String, now: Long): Boolean {
+    /** 只读判断：这次请求是否还在上一次回包后的 5.6 秒里。 */
+    private fun isCoolingDown(key: String, now: Long): Boolean = synchronized(this) {
         val last = lastRequestAt[key]
-        if (last != null && now - last < gapMillis) return false
-        lastRequestAt[key] = now
-        return true
+        last != null && now - last < gapMillis
+    }
+
+    /** 冷却从上一次请求的回包完成时刻开始算。 */
+    private fun recordRequest(key: String, at: Long) {
+        synchronized(this) { lastRequestAt[key] = at }
     }
 
     companion object {

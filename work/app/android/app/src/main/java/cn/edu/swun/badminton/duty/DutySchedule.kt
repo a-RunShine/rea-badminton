@@ -17,6 +17,7 @@ enum class DutyRunMode {
  * - 17:50 闹钟拉起前台服务，检查账号并发出提醒（提醒本身就是通知）。
  * - 17:58 复查一次账号。
  * - 17:59:50 进入抢场循环。
+ * - 18:00:00 服务端放场；首次查场在放场后 [QUERY_START_DELAY_MILLIS] 才发。
  * - 18:05 停止发起新请求，等在途请求回包。
  */
 object DutySchedule {
@@ -29,6 +30,22 @@ object DutySchedule {
     /** 下单窗口只有 [BookingWindow] 一个来源，闹钟和引擎不会各改各的。 */
     const val BOOKING_START_SECOND_OF_DAY = BookingWindow.START_SECOND_OF_DAY
     const val BOOKING_END_SECOND_OF_DAY = BookingWindow.END_SECOND_OF_DAY
+
+    /** 学校放场的服务端时刻：18:00:00。 */
+    const val RELEASE_SECOND_OF_DAY = 18 * 3600
+
+    /**
+     * 放场后首次查场的安全余量（服务端毫秒）。
+     *
+     * 12-18 值班日志：17:59:50~56 发的查场全被学校回 `fail=BUSINESS status=400`，
+     * 但本地冷却从发出时刻开始计时，结果每个账号在 18:00 放场那一拍都被跳过；
+     * 而 17:59:59.445 回来的查询仍是 400，18:00:01.077 才第一次看到可订场次。
+     * 服务端时间由 Date 响应头校准，误差约 ±1 秒（Date 只到秒）加半个往返：
+     * 笔记本实测往返 84 ms，17:50/17:58 的规则检查通常亚秒级。留 1.5 秒能挡住
+     * 一次提前查询（代价是烧掉该账号 5.6 秒冷却），又只比放场晚 1.5 秒开查。
+     * [BookingWindow.START_SECOND_OF_DAY] 保持 17:59:50：它只负责唤醒循环。
+     */
+    const val QUERY_START_DELAY_MILLIS = 1_500L
 
     /** 开机时钟可能有一两分钟误差，17:40 之后拉起都按正常时间线走。 */
     private const val SCHEDULED_WINDOW_START_SECOND = 17 * 3600 + 40 * 60
@@ -51,6 +68,10 @@ object DutySchedule {
     /** 服务端时间下的目标日（学校明天）。 */
     fun targetDate(nowMillis: Long, offsetMillis: Long = 0L): String =
         TargetDate.tomorrow(nowMillis + offsetMillis)
+
+    /** 允许发第一次查场的本机时刻：服务端 18:00:00 + [QUERY_START_DELAY_MILLIS]。 */
+    fun queryStartAt(nowMillis: Long, offsetMillis: Long = 0L): Long =
+        atSecondOfDay(nowMillis, RELEASE_SECOND_OF_DAY, offsetMillis) + QUERY_START_DELAY_MILLIS
 
     /** 下一次 17:50；已经过了今天的点就排到明天。开关刚打开时用这个。 */
     fun nextAlarmMillis(nowMillis: Long): Long {

@@ -88,7 +88,7 @@ class NightBookingPreferenceTest {
                 21 to SlotPreference.NORMAL,
             ),
         )
-        val clock = FakeClock(at(18, 0))
+        val clock = FakeClock(at(18, 0, 2))
         val api = FakeApi(
             listOf(
                 courtSession("c1-18", 18),
@@ -142,7 +142,7 @@ class NightBookingPreferenceTest {
 
     @Test
     fun `night step submits one session per beat when max sessions is one`() = runTest {
-        val clock = FakeClock(at(18, 0))
+        val clock = FakeClock(at(18, 0, 2))
         val api = FakeApi(
             listOf(
                 courtSession("c1-18", 18),

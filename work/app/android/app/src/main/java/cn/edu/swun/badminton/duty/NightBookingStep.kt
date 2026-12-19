@@ -8,7 +8,6 @@ import cn.edu.swun.badminton.engine.EngineClock
 import cn.edu.swun.badminton.engine.LoginProbe
 import cn.edu.swun.badminton.engine.NightMetronome
 import cn.edu.swun.badminton.engine.ParallelRoundBooker
-import cn.edu.swun.badminton.engine.QueryBeat
 import cn.edu.swun.badminton.engine.RoundReport
 import cn.edu.swun.badminton.engine.SessionsQueryScheduler
 import kotlinx.coroutines.CoroutineScope
@@ -24,6 +23,11 @@ import kotlinx.coroutines.launch
  * 每 [step] 走一拍查场；在 17:59:50~18:05 的下单窗口内，把最新快照交给
  * 并行下单器分配一轮，然后把提交放到后台协程里跑：步骤本身不等回包，
  * 所以某一轮下单在途（哪怕某个账号慢 10 秒）也不会停掉查场节拍。
+ * 查场本身同样放到后台协程里跑（挂在当前协程下、[drain] 会等），一拍发出去
+ * 就立刻排下一拍，多个账号的查询同时在途。
+ * 放场前的查场（服务端 18:00:00 前）只会拿到 400 并烧掉账号 5.6 秒冷却，所以
+ * 服务端 18:00:00 + [DutySchedule.QUERY_START_DELAY_MILLIS] 之前不发查场、不开轮次；
+ * 等待期间不推进节拍器，到点的那一拍在下一次 [step]（≤500 ms）立即发出。
  * 收工时 [drain] 等在途轮次全部回包落库；取消运行协程会连带取消这些后台单。
  *
  * 抢场上限在每一拍开头现读（上限 + 目标日期已订场次数），到顶就不再查场、
@@ -53,6 +57,7 @@ class NightBookingStep(
     /** 后台轮次结算时会写入，步骤循环同时会读；用同步集合包住。 */
     private val retiredAccountIds = mutableSetOf<String>()
     private val launchedRounds = mutableListOf<Job>()
+    private val launchedBeats = mutableListOf<Job>()
 
     private var probed = false
     private var maxSessions = DEFAULT_MAX_SESSIONS
@@ -74,11 +79,16 @@ class NightBookingStep(
             }
         }
 
+        // 放场前不发查场：早发只会拿到 400，还会把账号的 5.6 秒冷却从发出时刻烧掉。
+        if (now < DutySchedule.queryStartAt(now, offsetMillis())) return
+
         if (metronome.isDue(now)) {
-            when (scheduler.runBeat()) {
-                is QueryBeat.Queried -> Unit
-                else -> Unit
+            // 查场放后台跑、不等回包：慢查询不会把整条节拍线卡成串行。
+            val beat = CoroutineScope(currentCoroutineContext()).launch(start = CoroutineStart.UNDISPATCHED) {
+                scheduler.runBeat()
             }
+            launchedBeats += beat
+            launchedBeats.removeAll { it.isCompleted }
             metronome.advance(clock.nowMillis(), scheduler.availableAccounts().size)
         }
 
@@ -124,6 +134,7 @@ class NightBookingStep(
 
     override suspend fun drain() {
         launchedRounds.toList().joinAll()
+        launchedBeats.toList().joinAll()
         roundBooker.awaitIdle()
     }
 
