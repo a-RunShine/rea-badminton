@@ -284,6 +284,89 @@ class VenueApiClientTest {
         )
     }
 
+    @Test
+    fun `rule response with a Date header reports a clock sample`() = runTest {
+        val serverMillis = java.time.Instant.parse("2026-12-19T10:30:33Z").toEpochMilli()
+        val localMillis = serverMillis - 7_200L
+        val samples = mutableListOf<Pair<Long, Long>>()
+        val clockedApi = VenueApiClient(
+            client = OkHttpClient(),
+            baseUrl = server.url("/onesports-gateway").toString().trimEnd('/'),
+            onClockSample = { offset, rtt -> samples += offset to rtt },
+            wallClockMillis = { localMillis },
+        )
+        server.enqueue(
+            MockResponse()
+                .setResponseCode(200)
+                .addHeader("Date", "Sat, 19 Dec 2026 10:30:33 GMT")
+                .setBody("""{"number":3}"""),
+        )
+
+        val result = clockedApi.rule("token-r")
+
+        assertTrue(result is ApiResult.Success)
+        assertEquals(1, samples.size)
+        assertEquals(7_200L, samples.single().first)
+        assertEquals(0L, samples.single().second)
+    }
+
+    @Test
+    fun `response without a parseable Date header reports no clock sample`() = runTest {
+        val samples = mutableListOf<Pair<Long, Long>>()
+        val clockedApi = VenueApiClient(
+            client = OkHttpClient(),
+            baseUrl = server.url("/onesports-gateway").toString().trimEnd('/'),
+            onClockSample = { offset, rtt -> samples += offset to rtt },
+        )
+        server.enqueue(
+            MockResponse()
+                .setResponseCode(200)
+                .addHeader("Date", "not a date")
+                .setBody("""{"number":3}"""),
+        )
+
+        assertTrue(clockedApi.rule("token-r") is ApiResult.Success)
+        assertTrue(samples.isEmpty())
+    }
+
+    @Test
+    fun `clock sample needs a parseable Date and falls back to zero without one`() {
+        val response = SchoolHttp.Raw.Response(
+            status = 200,
+            body = "{}",
+            dateHeader = null,
+            sentAtMillis = 1_000L,
+            receivedAtMillis = 1_050L,
+        )
+
+        assertEquals(null, response.clockSample())
+        // 默认参数保持旧调用方编译：无 Date 时样本为空。
+        assertEquals(null, SchoolHttp.Raw.Response(200, "{}").clockSample())
+    }
+
+    @Test
+    fun `sessions error response with a Date header still reports a clock sample`() = runTest {
+        val serverMillis = java.time.Instant.parse("2026-12-19T10:30:33Z").toEpochMilli()
+        val samples = mutableListOf<Pair<Long, Long>>()
+        val clockedApi = VenueApiClient(
+            client = OkHttpClient(),
+            baseUrl = server.url("/onesports-gateway").toString().trimEnd('/'),
+            onClockSample = { offset, rtt -> samples += offset to rtt },
+            wallClockMillis = { serverMillis - 1_500L },
+        )
+        server.enqueue(
+            MockResponse()
+                .setResponseCode(400)
+                .addHeader("Date", "Sat, 19 Dec 2026 10:30:33 GMT")
+                .setBody("""{"message":"bad"}"""),
+        )
+
+        val result = clockedApi.sessions("token-1", VenueFields.field1to6.id, "2026-12-09")
+
+        assertTrue(result is ApiResult.Failure)
+        assertEquals(listOf(1_500L to 0L), samples)
+    }
+
     private fun reserveRequest() = ReserveRequest(
         maxSessions = 3,
         orderUseDate = "1796745600000",

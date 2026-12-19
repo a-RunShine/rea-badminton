@@ -41,4 +41,57 @@ class ClockSyncTest {
         assertEquals(0L, sync.offsetMillis)
         assertEquals(clock.now, sync.serverNowMillis())
     }
+
+    @Test
+    fun `date header sample calibrates the offset without a sampler`() = runTest {
+        val sync = ClockSync(clock = FakeClock())
+
+        sync.recordSample(offsetMillis = 3_200L, roundTripMillis = 40L)
+
+        assertTrue(sync.isCalibrated)
+        assertEquals(3_200L, sync.offsetMillis)
+    }
+
+    @Test
+    fun `multiple samples use the median of fast round trips`() = runTest {
+        val sync = ClockSync(clock = FakeClock())
+
+        sync.recordSample(offsetMillis = 1_000L, roundTripMillis = 120L)
+        sync.recordSample(offsetMillis = 5_000L, roundTripMillis = 300L)
+        sync.recordSample(offsetMillis = 9_000L, roundTripMillis = 501L)
+
+        assertTrue(sync.isCalibrated)
+        assertEquals(5_000L, sync.offsetMillis)
+    }
+
+    @Test
+    fun `all slow samples fall back to the shortest round trip`() = runTest {
+        val sync = ClockSync(clock = FakeClock())
+
+        sync.recordSample(offsetMillis = 1_000L, roundTripMillis = 600L)
+        sync.recordSample(offsetMillis = 2_000L, roundTripMillis = 900L)
+        sync.recordSample(offsetMillis = 9_000L, roundTripMillis = 900L)
+
+        assertEquals(1_000L, sync.offsetMillis)
+        assertTrue(sync.isCalibrated)
+    }
+
+    @Test
+    fun `no samples stays uncalibrated at zero`() = runTest {
+        val sync = ClockSync(clock = FakeClock())
+
+        assertFalse(sync.refresh())
+        assertFalse(sync.isCalibrated)
+        assertEquals(0L, sync.offsetMillis)
+    }
+
+    @Test
+    fun `a failing refresh keeps a previously recorded date sample`() = runTest {
+        val sync = ClockSync(ClockOffsetSampler { null }, FakeClock())
+        sync.recordSample(offsetMillis = 2_400L, roundTripMillis = 30L)
+
+        assertTrue(sync.refresh())
+        assertTrue(sync.isCalibrated)
+        assertEquals(2_400L, sync.offsetMillis)
+    }
 }
