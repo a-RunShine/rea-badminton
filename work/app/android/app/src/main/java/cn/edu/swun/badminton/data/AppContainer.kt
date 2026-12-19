@@ -55,7 +55,6 @@ import cn.edu.swun.badminton.engine.RunLogFormat
 import cn.edu.swun.badminton.engine.SessionsQueryScheduler
 import cn.edu.swun.badminton.engine.SystemEngineClock
 import cn.edu.swun.badminton.engine.VenueApi
-import cn.edu.swun.badminton.network.HttpClockOffsetSampler
 import cn.edu.swun.badminton.network.OrderApiClient
 import cn.edu.swun.badminton.network.UserInfoClient
 import cn.edu.swun.badminton.network.VenueApiClient
@@ -119,7 +118,19 @@ class AppContainer(context: Context) {
         )
     }
 
-    val venueApi: VenueApi by lazy { VenueApiClient() }
+    /**
+     * 服务端时间校准：样本来自场馆接口响应头的 `Date`（账号检查、查场、下单都会回调），
+     * 不再单独发 HEAD 请求。
+     */
+    val clockSync: ClockSync by lazy {
+        ClockSync(clock = SystemEngineClock)
+    }
+
+    val venueApi: VenueApi by lazy {
+        VenueApiClient(onClockSample = { offsetMillis, roundTripMillis ->
+            clockSync.recordSample(offsetMillis, roundTripMillis)
+        })
+    }
 
     val orderApi: OrderApi by lazy { OrderApiClient() }
 
@@ -144,14 +155,6 @@ class AppContainer(context: Context) {
 
     private val dutyLogsDir: File
         get() = File(appContext.filesDir, DutyLogStorage.DIR_NAME)
-
-    /** 服务端时间采样；取不到时 [ClockSync] 退回本机时钟并标未校准。 */
-    val clockSync: ClockSync by lazy {
-        ClockSync(
-            sampler = HttpClockOffsetSampler(),
-            clock = SystemEngineClock,
-        )
-    }
 
     val dutyAlarmScheduler: DutyAlarmScheduler by lazy {
         DutyAlarmScheduler(

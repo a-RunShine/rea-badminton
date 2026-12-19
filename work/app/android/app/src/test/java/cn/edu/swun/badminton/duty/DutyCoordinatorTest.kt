@@ -47,6 +47,7 @@ class DutyCoordinatorTest {
             clock = clock,
         )
         val checkTimes = mutableListOf<Long>()
+        var onCheck: (() -> Unit)? = null
         var checkThrow: Throwable? = null
         var checkResults: List<AccountCheck> = listOf(
             AccountCheck("a1", "账号0001", DutyAccountState.AVAILABLE),
@@ -77,6 +78,7 @@ class DutyCoordinatorTest {
             clockSync = clockSync,
             checker = DutyAccountChecker {
                 checkTimes += clock.now
+                onCheck?.invoke()
                 checkThrow?.let { throw it }
                 checkResults
             },
@@ -155,6 +157,67 @@ class DutyCoordinatorTest {
         )
         assertTrue(harness.logLines.any { it == "accounts_checked available=1/1 waiting=17:58" })
         assertTrue(harness.logLines.any { it == "wakeup stage=CheckingInitial" })
+    }
+
+    @Test
+    fun `clock calibration comes from response samples after account checks`() = runTest {
+        val harness = Harness(at(17, 50), this)
+        // 模拟每次账号检查的接口响应带回 Date 头：偏移 7.2 秒，往返 80 毫秒。
+        harness.onCheck = {
+            harness.logLines += "check_request_done"
+            harness.clockSync.recordSample(7_200L, 80L)
+        }
+
+        harness.coordinator.wakeupAt(at(17, 50))
+        advanceUntilIdle()
+
+        // 不再走独立的 HEAD 采样，所以没有额外采样调用。
+        assertTrue(harness.sampleTimes.isEmpty())
+        // 每个阶段记一次：17:50 初检、17:58 复查、18:00 抢场开始。
+        val clockLines = harness.logLines.filter { it.startsWith("clock_sync") }
+        assertEquals(3, clockLines.size)
+        assertTrue(clockLines.all { it == "clock_sync offset=7200ms" })
+        assertTrue(harness.logLines.none { it == "clock_sync uncalibrated" })
+        val clockAt = harness.logLines.indexOfFirst { it == "clock_sync offset=7200ms" }
+        val checkAt = harness.logLines.indexOfFirst { it == "check_request_done" }
+        assertTrue(clockAt > checkAt)
+        // 17:59:50 的开抢按校准后的服务端时间换算：本机 17:59:42.8 就对应服务端 17:59:50。
+        assertEquals(at(17, 59, 50), harness.stepTimes.first() + 7_200L)
+    }
+
+    @Test
+    fun `clock log at recheck shows the refined offset`() = runTest {
+        val harness = Harness(at(17, 50), this)
+        var checks = 0
+        harness.onCheck = {
+            checks++
+            harness.clockSync.recordSample(if (checks == 1) 3_000L else 5_000L, 60L)
+        }
+        harness.hangWaitIndexes += 0
+
+        harness.coordinator.wakeup(DutyWakeStage.Initial)
+        runCurrent()
+        assertEquals(listOf("clock_sync offset=3000ms"), harness.logLines.filter { it.startsWith("clock_sync") })
+
+        harness.coordinator.stopByUser()
+        harness.coordinator.wakeup(DutyWakeStage.Recheck)
+        advanceUntilIdle()
+        val clockLines = harness.logLines.filter { it.startsWith("clock_sync") }
+        // 初检一次 + 复查一次（复查后的 5 秒偏移一路带到抢场）。
+        assertTrue(clockLines.take(2).containsAll(listOf("clock_sync offset=3000ms", "clock_sync offset=5000ms")))
+        assertEquals("clock_sync offset=5000ms", clockLines.last())
+    }
+
+    @Test
+    fun `without response samples clock log stays uncalibrated and still books`() = runTest {
+        val harness = Harness(at(17, 50), this)
+
+        harness.coordinator.wakeupAt(at(17, 50))
+        advanceUntilIdle()
+
+        assertEquals(DutyState.Finished, harness.coordinator.state.value)
+        assertTrue(harness.logLines.any { it == "clock_sync uncalibrated" })
+        assertEquals(6, harness.stepTimes.size)
     }
 
     @Test

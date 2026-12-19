@@ -29,12 +29,23 @@ import okhttp3.RequestBody.Companion.toRequestBody
 class VenueApiClient(
     private val client: OkHttpClient = defaultClient(),
     private val baseUrl: String = DEFAULT_BASE_URL,
+    /** 每个带可解析 `Date` 响应头的响应回调一次，参数是「服务端 − 本机」偏移和往返耗时。 */
+    private val onClockSample: (offsetMillis: Long, roundTripMillis: Long) -> Unit = { _, _ -> },
+    private val wallClockMillis: () -> Long = System::currentTimeMillis,
 ) : VenueApi {
+
+    private suspend fun execute(request: okhttp3.Request): SchoolHttp.Raw {
+        val raw = SchoolHttp.execute(client, request, wallClockMillis)
+        if (raw is SchoolHttp.Raw.Response) {
+            raw.clockSample()?.let { onClockSample(it.offsetMillis, it.roundTripMillis) }
+        }
+        return raw
+    }
 
     override suspend fun rule(accessToken: String): ApiResult<BookingRule> {
         val url = "${baseUrl.trimEnd('/')}$RULE_PATH?soprtTypeId=$SPORT_TYPE_ID"
         val request = SchoolHttp.requestBuilder(accessToken, url).get().build()
-        return when (val raw = SchoolHttp.execute(client, request)) {
+        return when (val raw = execute(request)) {
             is SchoolHttp.Raw.Failed -> raw.result
             is SchoolHttp.Raw.Response -> {
                 VenueResponseParser.failureKind(raw.status, raw.body)?.let { kind ->
@@ -70,7 +81,7 @@ class VenueApiClient(
             .post(body.toRequestBody(JSON_MEDIA))
             .build()
 
-        return when (val raw = SchoolHttp.execute(client, request)) {
+        return when (val raw = execute(request)) {
             is SchoolHttp.Raw.Failed -> raw.result
             is SchoolHttp.Raw.Response -> {
                 VenueResponseParser.failureKind(raw.status, raw.body)?.let { kind ->
@@ -120,7 +131,7 @@ class VenueApiClient(
             .post(body.toRequestBody(JSON_MEDIA))
             .build()
 
-        return when (val raw = SchoolHttp.execute(client, httpRequest)) {
+        return when (val raw = execute(httpRequest)) {
             is SchoolHttp.Raw.Failed -> ReserveOutcome.Transient
             is SchoolHttp.Raw.Response -> ReserveClassifier.classify(raw.status, raw.body)
         }

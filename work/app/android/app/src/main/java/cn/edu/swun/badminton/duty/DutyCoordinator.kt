@@ -262,10 +262,9 @@ class DutyCoordinator(
             activeJob = scope.launch {
                 try {
                     _state.value = DutyState.CheckingInitial
-                    clockSync.refresh()
-                    logClockSync()
                     val checks = checkAccounts(refreshInvalid = true)
                     lastChecks = checks
+                    logClockSync()
                     notifier.update(noticeOf(checks, DutyNoticeStage.WAITING))
                     booking.step()
                     booking.drain()
@@ -284,10 +283,10 @@ class DutyCoordinator(
 
     private suspend fun runFromInitial() {
         _state.value = DutyState.CheckingInitial
-        clockSync.refresh()
-        logClockSync()
+        // 账号检查请求的响应头带 Date，时钟样本随响应回来；先查再记录偏移。
         val checks = checkAccounts(refreshInvalid = true)
         lastChecks = checks
+        logClockSync()
         notifier.update(noticeOf(checks, DutyNoticeStage.WAITING))
         log.event(
             "accounts_checked",
@@ -307,11 +306,10 @@ class DutyCoordinator(
 
     private suspend fun runFromRecheck() {
         _state.value = DutyState.Rechecking
-        clockSync.refresh()
-        logClockSync()
         // 复查不再重复重登：同一账号一晚上只踢一次。
         val checks = checkAccounts(refreshInvalid = false)
         lastChecks = checks
+        logClockSync()
         notifier.update(noticeOf(checks, DutyNoticeStage.RECHECKED))
         log.event("rechecked", "")
         reached.getAndUpdate { max(it, RANK_WAITING_WINDOW) }
@@ -329,6 +327,7 @@ class DutyCoordinator(
     private suspend fun runFromBooking() {
         _state.value = DutyState.Booking
         reached.getAndUpdate { max(it, RANK_BOOKING) }
+        logClockSync()
         val bookingEnd = DutySchedule.atSecondOfDay(
             clock.nowMillis(),
             DutySchedule.BOOKING_END_SECOND_OF_DAY,
