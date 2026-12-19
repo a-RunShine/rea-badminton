@@ -284,6 +284,32 @@ class ParallelRoundBookerTest {
     }
 
     @Test
+    fun `a slow response starts the cooldown when it returns, not when it is sent`() = runTest {
+        val clock = FakeClock(1_000L)
+        val api = FakeReserveApi { _, request ->
+            clock.now += 10_000
+            ReserveOutcome.Booked("o-" + request.sessionIds.joinToString("-"))
+        }
+        val orders = FakeOrderStore()
+        val sessions = listOf(session(court = 1, hour = 18), session(court = 2, hour = 18))
+        val subject = booker(clock, api, orders)
+
+        // 1 秒发出，11 秒回包：冷却从 11 秒算，不能因为「发出去已过 10 秒」就当成好了。
+        assertEquals(1, subject.runRound(accounts(1), date, 1, sessions, accountDailyLimit = 3).submissions.size)
+
+        // 回包后 2 秒：仍在冷却，这一轮跳过该账号。
+        clock.now = 13_000
+        assertTrue(subject.startRound(accounts(1), date, 1, sessions, accountDailyLimit = 3) == null)
+
+        // 回包后 5.6 秒：放开。
+        clock.now = 16_600
+        val third = subject.startRound(accounts(1), date, 1, sessions, accountDailyLimit = 3)
+        assertTrue(third != null)
+        third!!.await()
+        assertEquals(2, api.requests.size)
+    }
+
+    @Test
     fun `a retired or auth expired account does not cancel the rest of the round`() = runTest {
         val clock = FakeClock()
         val api = FakeReserveApi { token, request ->

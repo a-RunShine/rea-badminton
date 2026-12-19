@@ -94,4 +94,19 @@ class DutyScheduleTest {
         assertEquals(DutyRunMode.SCHEDULED, DutySchedule.modeAt(local))
         assertEquals(DutyRunMode.OFF_SCHEDULE, DutySchedule.modeAt(local, 3_000L))
     }
+
+    @Test
+    fun `first query waits until server release plus the safety margin`() {
+        // 本机 17:59:58、服务端快 3 秒：本地 17:59:57 是服务端放场，再等 1.5 秒。
+        val local = at(17, 59, 58)
+        assertEquals(
+            local + 500L,
+            DutySchedule.queryStartAt(local, 3_000L),
+        )
+        // 本机 17:59:55 + 服务端慢 2 秒 = 服务端 17:59:53，首次查场在本机 18:00:03.5。
+        assertEquals(
+            at(18, 0, 3) + 500L,
+            DutySchedule.queryStartAt(at(17, 59, 55), -2_000L),
+        )
+    }
 }

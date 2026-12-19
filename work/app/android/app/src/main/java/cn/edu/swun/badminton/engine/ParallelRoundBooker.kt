@@ -52,7 +52,9 @@ data class RoundReport(val submissions: List<RoundSubmission>) {
  * - 分完后所有账号同一时刻发起（`supervisorScope` 隔离，单个账号抛异常不影响别人）：
  *   错开只会让靠后的账号出手更晚，严格劣于同时打（issue #17、ADR-0003）。
  * - 一轮最多等于传进来的账号数；同一个账号一轮只拿一单。
- * - 每个账号的 5.6 秒冷却从请求发出时刻算起；没到冷却的账号这一轮跳过，不等待。
+ * - 每个账号的 5.6 秒冷却从请求回包完成时刻算起（在途由 `inflight` 占住）：
+ *   12-18 日志里按发出时刻算，10 秒慢响应一回来就被当成「已冷却」立刻重发，
+ *   3 个账号收到 THROTTLED；按回包算就不会。
  * - 失败分类沿用 #9：已约满标场次、限流跳过本轮、停用整晚退出、登录失效退出轮换、
  *   5xx 稍后重试。
  * - 上一轮还有账号在途时，下一轮的分配仍可进行：在途账号、在途场次和它们占用的
@@ -268,33 +270,39 @@ class ParallelRoundBooker(
     ): RoundSubmission {
         try {
             return accountLocks.withAccount(assignment.account.id) {
-                stateMutex.withLock { lastReserveAt[assignment.account.id] = clock.nowMillis() }
                 val startedAt = clock.nowMillis()
                 try {
                     val result = submitter.submit(assignment.account, date, assignment.block, maxSessions)
-                    stateMutex.withLock { remember(assignment.account.id, assignment.block, result.outcome) }
+                    // 冷却从回包完成时刻算：学校按处理/响应时刻计 5 秒窗口。
+                    val finishedAt = clock.nowMillis()
+                    stateMutex.withLock {
+                        lastReserveAt[assignment.account.id] = finishedAt
+                        remember(assignment.account.id, assignment.block, result.outcome)
+                    }
                     safeLog(
                         RunLogFormat.submit(
-                            nowMillis = clock.nowMillis(),
+                            nowMillis = finishedAt,
                             accountName = assignment.account.name,
                             block = assignment.block,
                             outcome = result.outcome,
-                            costMillis = clock.nowMillis() - startedAt,
+                            costMillis = finishedAt - startedAt,
                         ),
                     )
                     RoundSubmission(assignment.account, assignment.block, result.attempt)
                 } catch (cancelled: CancellationException) {
                     throw cancelled
                 } catch (t: Throwable) {
+                    val finishedAt = clock.nowMillis()
+                    stateMutex.withLock { lastReserveAt[assignment.account.id] = finishedAt }
                     // 单个账号异常只影响它自己：不标场次，下一轮再试。也要留一行，
                     // 否则这一单像没发生过。
                     safeLog(
                         RunLogFormat.submitError(
-                            nowMillis = clock.nowMillis(),
+                            nowMillis = finishedAt,
                             accountName = assignment.account.name,
                             block = assignment.block,
                             errorType = t.javaClass.simpleName,
-                            costMillis = clock.nowMillis() - startedAt,
+                            costMillis = finishedAt - startedAt,
                         ),
                     )
                     RoundSubmission(

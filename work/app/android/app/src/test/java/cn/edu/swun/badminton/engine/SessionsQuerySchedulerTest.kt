@@ -306,4 +306,172 @@ class SessionsQuerySchedulerTest {
 
         assertEquals(listOf("s-19:00:00"), scheduler.store.allSessions().map { it.id })
     }
+
+    @Test
+    fun `a busy account's slot goes to the next free account in the same beat`() = runTest {
+        val clock = FakeClock(0L)
+        val api = FakeApi()
+        val locks = AccountLocks()
+        val scheduler = SessionsQueryScheduler(
+            clock = clock,
+            api = api,
+            accounts = { listOf(EngineAccount("a", "ta", "账号01"), EngineAccount("b", "tb", "账号02")) },
+            accountLocks = locks,
+        )
+
+        // a 正在下单：这一拍不该整拍空过，直接让 b 去查。
+        val lock = locks.lockFor("a")
+        assertTrue(lock.tryLock())
+        try {
+            assertTrue(scheduler.runBeat() is QueryBeat.Queried)
+            assertEquals(listOf("tb"), api.calls.map { it.token })
+        } finally {
+            lock.unlock()
+        }
+
+        // 下一拍轮到 a（冷却已过）。
+        clock.now = 5_600
+        assertTrue(scheduler.runBeat() is QueryBeat.Queried)
+        assertEquals(listOf("tb", "ta"), api.calls.map { it.token })
+    }
+
+    @Test
+    fun `a cooling account's slot also goes to the next free account`() = runTest {
+        val clock = FakeClock(0L)
+        val api = FakeApi()
+        val scheduler = SessionsQueryScheduler(
+            clock = clock,
+            api = api,
+            accounts = { listOf(EngineAccount("a", "ta", "账号01"), EngineAccount("b", "tb", "账号02")) },
+        )
+
+        // b 暂不可用：a 在 0 秒查一拍、冷却结束 6 秒后再查一拍，轮换位置回到 a。
+        scheduler.markInvalid("b")
+        scheduler.runBeat()
+        clock.now = 6_000
+        scheduler.runBeat()
+        scheduler.restoreAccount("b")
+
+        // 6.1 秒轮到 a 的位置，a 还在 5.6 秒冷却里；b 从没查过，这一拍直接给 b。
+        clock.now = 6_100
+        assertTrue(scheduler.runBeat() is QueryBeat.Queried)
+        assertEquals(listOf("ta", "ta", "tb"), api.calls.map { it.token })
+    }
+
+    @Test
+    fun `all accounts busy logs one skip with the first candidate`() = runTest {
+        val clock = FakeClock(0L)
+        val api = FakeApi()
+        val locks = AccountLocks()
+        val lines = mutableListOf<String>()
+        val scheduler = SessionsQueryScheduler(
+            clock = clock,
+            api = api,
+            accounts = { listOf(EngineAccount("a", "ta", "账号01"), EngineAccount("b", "tb", "账号02")) },
+            accountLocks = locks,
+            runLog = RunLog { lines += it },
+        )
+
+        val la = locks.lockFor("a")
+        val lb = locks.lockFor("b")
+        assertTrue(la.tryLock())
+        assertTrue(lb.tryLock())
+        try {
+            assertEquals(QueryBeat.Busy, scheduler.runBeat())
+            assertTrue(api.calls.isEmpty())
+            assertTrue(lines.any { it.contains("beat skip acc=账号01 because=busy") })
+        } finally {
+            la.unlock()
+            lb.unlock()
+        }
+    }
+
+    @Test
+    fun `cooldown starts when a slow query returns, not when it is sent`() = runTest {
+        val clock = FakeClock(0L)
+        val gate = CompletableDeferred<Unit>()
+        val api = object : VenueApi {
+            val callsAt = mutableListOf<Long>()
+
+            override suspend fun rule(accessToken: String): ApiResult<BookingRule> =
+                ApiResult.Success(BookingRule(3))
+
+            override suspend fun sessions(
+                accessToken: String,
+                fieldId: String,
+                date: String,
+            ): ApiResult<List<VenueSession>> {
+                callsAt += clock.now
+                if (callsAt.size == 1) {
+                    clock.now += 10_000
+                    gate.await()
+                }
+                return ApiResult.Success(emptyList())
+            }
+
+            override suspend fun reserve(accessToken: String, request: ReserveRequest): ReserveOutcome =
+                ReserveOutcome.Transient
+        }
+        val scheduler = SessionsQueryScheduler(
+            clock = clock,
+            api = api,
+            accounts = { listOf(EngineAccount("a", "ta")) },
+        )
+
+        // 0 秒发出，10 秒后才回包。
+        val first = async { scheduler.runBeat() }
+        runCurrent()
+        clock.now = 10_000
+        gate.complete(Unit)
+        runCurrent()
+        assertTrue(first.await() is QueryBeat.Queried)
+
+        // 回包刚结束就再查（发请求后已过 10 秒）仍要等满 5.6 秒。
+        clock.now = 10_001
+        assertEquals(QueryBeat.Throttled, scheduler.runBeat())
+        clock.now = 15_599
+        assertEquals(QueryBeat.Throttled, scheduler.runBeat())
+        clock.now = 15_600
+        assertTrue(scheduler.runBeat() is QueryBeat.Queried)
+        assertEquals(listOf(0L, 15_600L), api.callsAt)
+    }
+
+    @Test
+    fun `login probe cooldown also starts at response completion`() = runTest {
+        val clock = FakeClock(0L)
+        val api = object : VenueApi {
+            var calls = 0
+
+            override suspend fun rule(accessToken: String): ApiResult<BookingRule> {
+                calls++
+                clock.now += 3_000
+                return ApiResult.Success(BookingRule(3))
+            }
+
+            override suspend fun sessions(
+                accessToken: String,
+                fieldId: String,
+                date: String,
+            ): ApiResult<List<VenueSession>> = ApiResult.Success(emptyList())
+
+            override suspend fun reserve(accessToken: String, request: ReserveRequest): ReserveOutcome =
+                ReserveOutcome.Transient
+        }
+        val scheduler = SessionsQueryScheduler(
+            clock = clock,
+            api = api,
+            accounts = { listOf(EngineAccount("a", "ta")) },
+        )
+
+        assertTrue(scheduler.probeLogin() is LoginProbe.Probed)
+
+        // 0 秒发出、3 秒回包：4 秒时还在冷却，8.6 秒（= 3 秒 + 5.6 秒）才放开。
+        clock.now = 4_000
+        assertEquals(LoginProbe.Throttled, scheduler.probeLogin())
+        clock.now = 8_599
+        assertEquals(LoginProbe.Throttled, scheduler.probeLogin())
+        clock.now = 8_600
+        assertTrue(scheduler.probeLogin() is LoginProbe.Probed)
+        assertEquals(2, api.calls)
+    }
 }
